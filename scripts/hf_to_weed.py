@@ -14,12 +14,13 @@ Usage:
     python3 hf_to_weed.py --model_dir <path_to_hf_model> --output <output.weed> --arch gpt2
     python3 hf_to_weed.py --list_keys --model_dir <path_to_hf_model>
 
-Supported architectures: gpt2, qwen
+Supported architectures: gpt2, qwen (Qwen2 and Qwen2.5 text models only)
 """
 
 import argparse
 import json
 import os
+import re
 import struct
 import sys
 from pathlib import Path
@@ -383,7 +384,7 @@ def write_transformer_encoder_layer(f, tensors, layer_idx, config, mask_val):
 
 def write_qwen_transformer_layer(f, tensors, layer_idx, config, mask_val):
     """
-    Qwen2/Qwen3 decoder layer. Key differences from GPT-2/BERT:
+    Qwen2 decoder layer. Key differences from GPT-2/BERT:
     - Separate q_proj, k_proj, v_proj (GQA: k/v heads may be fewer)
     - SwiGLU FFN: gate_proj + up_proj → silu(gate) * up → down_proj
     - RMSNorm instead of LayerNorm (no beta/bias — we write zeros)
@@ -468,6 +469,41 @@ def write_swiglu(f, gate_w: np.ndarray, up_w: np.ndarray,
     write_linear(f, gate_w, None, label=f'{label}.gate_proj')
     write_linear(f, up_w,   None, label=f'{label}.up_proj')
     write_linear(f, down_w, None, label=f'{label}.down_proj')
+
+# Every tensor that write_qwen_model() writes to the Weed file
+QWEN_TENSOR_PATTERN = re.compile(
+    r'model\.embed_tokens\.weight'
+    r'|model\.layers\.\d+\.('
+    r'self_attn\.[qkvo]_proj\.(weight|bias)'
+    r'|mlp\.(gate|up|down)_proj\.weight'
+    r'|(input|post_attention)_layernorm\.weight)'
+    r'|model\.norm\.weight'
+    r'|lm_head\.weight')
+
+def check_qwen_model_type(model_type):
+    """
+    Weed's Qwen decoder layer is the Qwen2 (and Qwen2.5) design. Other Qwen
+    families add parts that it lacks, like Qwen3's query and key norms.
+    """
+    if ('qwen' in model_type) and (model_type != 'qwen2'):
+        sys.exit(f"ERROR: model_type '{model_type}' is not supported. Weed "
+                 "can only represent Qwen2 and Qwen2.5 text models "
+                 "(model_type 'qwen2'). Nothing was written.")
+
+def check_qwen_tensors(tensors):
+    """
+    Refuse a checkpoint with tensors that write_qwen_model() would ignore,
+    since the converted model would have the wrong outputs.
+    """
+    extra = sorted(k for k in tensors
+                   if not QWEN_TENSOR_PATTERN.fullmatch(k)
+                   # Rotary tables, which Weed recomputes on load
+                   and not k.endswith('.rotary_emb.inv_freq'))
+    if extra:
+        shown = ', '.join(extra[:4]) + (', ...' if len(extra) > 4 else '')
+        sys.exit(f"ERROR: this checkpoint has {len(extra)} tensor(s) that "
+                 f"Weed's Qwen2 layers can't represent: {shown}. "
+                 "Nothing was written.")
 
 def write_qwen_model(f, tensors, config):
     n_layer     = config['n_layer']
@@ -688,9 +724,8 @@ def main():
 
     model_dir = Path(args.model_dir)
 
-    tensors = load_safetensors(model_dir)
-
     if args.list_keys:
+        tensors = load_safetensors(model_dir)
         for k, v in sorted(tensors.items()):
             print(f"  {k:60s} {str(v.shape):30s} {v.dtype}")
         return
@@ -704,8 +739,8 @@ def main():
 
     # Auto-detect architecture
     arch = args.arch
+    model_type = (raw_config.get('model_type') or '').lower()
     if arch == 'auto':
-        model_type = raw_config.get('model_type', '').lower()
         if 'gpt2' in model_type:
             arch = 'gpt2'
         elif 'bert' in model_type:
@@ -720,13 +755,19 @@ def main():
 
     print(f"Architecture: {arch}")
     if arch == 'bert':
-        write_bert_model(None, tensors, None)  # raises: not supported
+        write_bert_model(None, None, None)  # raises: not supported
+    if arch == 'qwen':
+        check_qwen_model_type(model_type)
     config = normalise_config(raw_config, arch, args.mask_val)
     if (arch == 'gpt2') and (config['activation_function'] != 'gelu_new'):
         print(f"WARNING: activation_function is "
               f"'{config['activation_function']}', but Weed's GeLU module is "
               "the tanh approximation ('gelu_new'): outputs will differ.")
     print(f"Config: {json.dumps(config, indent=2)}")
+
+    tensors = load_safetensors(model_dir)
+    if arch == 'qwen':
+        check_qwen_tensors(tensors)
 
     output_path = Path(args.output)
     with open(output_path, 'wb') as f:

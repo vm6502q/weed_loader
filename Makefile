@@ -29,7 +29,7 @@ help:
 build-deps:
 ifneq ($(OS),Windows_NT)
 ifeq ($(QRACK_PRESENT),)
-	git clone https://github.com/unitaryfund/qrack.git; cd qrack; git checkout 80e8268f076ebd6520dd2b69e7969d61f690b357; cd ..
+	git clone https://github.com/unitaryfund/qrack.git; cd qrack; git checkout 86d3637885949800c2d60e8f8281a496463f4061; cd ..
 endif
 	mkdir -p qrack/build
 ifeq ($(UNAME_S),Linux)
@@ -52,7 +52,7 @@ endif
 	rm -rf weed_loader/weed_system/weed_lib
 	rm -rf weed_loader/weed_system/cl_precompile
 ifeq ($(WEED_PRESENT),)
-	git clone https://github.com/vm6502q/weed.git; cd weed; git checkout 04b69bf4b47c87c275965001bbe7dcb7a16b92fa; cd ..
+	git clone https://github.com/vm6502q/weed.git; cd weed; git checkout 3fe1327a05f4d26c565ff50e97149104f7f76498; cd ..
 endif
 	mkdir -p weed/build
 ifeq ($(UNAME_S),Linux)
