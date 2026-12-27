@@ -23,6 +23,19 @@ Rethinking AI/ML library design this way, `Weed` has realized a rather unique an
 
 Much like `Qrack`, `Weed` is designed to make the correct thing the default—and the expensive thing explicit.
 
+## Fine-tuning
+
+`scripts/fine_tuning.py` trains a converted model on a data file, and prints the loss at every step:
+
+```
+python3 scripts/hf_to_weed.py --model_dir path/to/hf_model --output model.weed
+python3 scripts/fine_tuning.py --model model.weed --tokenizer path/to/hf_model --data train.jsonl --epochs 3 --rate 1e-5 --output tuned.weed
+```
+
+Each line of a `.jsonl` file is one example, like `{"text": "..."}` or `{"prompt": "...", "completion": "..."}`. Any other file is read as one long plain text. The optimizer is Adam, unless you pass `--optimizer sgd`.
+
+From Python, call `WeedModule.train_step(input_ids, target_ids, learning_rate, optimizer="adam")` repeatedly. It returns the loss from before each update. Adam's moments last as long as the loaded module, and they are not saved with it.
+
 ## Useful environment variables
 
 If a transformer model you load or train runs into an OpenCL "out-of-resources" error (code `-5`), try setting environment variable `WEED_TELESCOPE_TRANSFORMERS` to any truthy value (like `1`) so that Weed will "telescope" transformer encoder layers, by migrating each parameter in each layer to CPU (off of GPU memory) once its immediate usefulness is done.

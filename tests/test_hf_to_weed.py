@@ -1,0 +1,134 @@
+"""
+Check which Qwen checkpoints hf_to_weed.py converts, and which it refuses.
+
+Uses tiny random checkpoints: no downloads, and no Weed build.
+
+Usage:
+    python3 -m unittest discover tests
+
+Needs: pip install safetensors numpy
+"""
+
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+
+import numpy as np
+from safetensors.numpy import save_file
+
+HF_TO_WEED = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                          os.pardir, 'scripts', 'hf_to_weed.py')
+
+VOCAB, D_MODEL, D_FF, LAYERS, HEADS, KV_HEADS = 11, 16, 24, 2, 4, 2
+HEAD_DIM = D_MODEL // HEADS
+
+
+def qwen2_tensors():
+    rng = np.random.default_rng(0)
+
+    def rand(*shape):
+        return rng.standard_normal(shape).astype(np.float32)
+
+    kv = KV_HEADS * HEAD_DIM
+    t = {
+        'model.embed_tokens.weight': rand(VOCAB, D_MODEL),
+        'model.norm.weight': rand(D_MODEL),
+        'lm_head.weight': rand(VOCAB, D_MODEL),
+    }
+    for i in range(LAYERS):
+        p = f'model.layers.{i}'
+        for name, out in (('q', D_MODEL), ('k', kv), ('v', kv)):
+            t[f'{p}.self_attn.{name}_proj.weight'] = rand(out, D_MODEL)
+            t[f'{p}.self_attn.{name}_proj.bias'] = rand(out)
+        t[f'{p}.self_attn.o_proj.weight'] = rand(D_MODEL, D_MODEL)
+        t[f'{p}.mlp.gate_proj.weight'] = rand(D_FF, D_MODEL)
+        t[f'{p}.mlp.up_proj.weight'] = rand(D_FF, D_MODEL)
+        t[f'{p}.mlp.down_proj.weight'] = rand(D_MODEL, D_FF)
+        t[f'{p}.input_layernorm.weight'] = rand(D_MODEL)
+        t[f'{p}.post_attention_layernorm.weight'] = rand(D_MODEL)
+    return t
+
+
+def qwen3_tensors():
+    t = {k: v for k, v in qwen2_tensors().items()
+         if not k.endswith('_proj.bias')}
+    for i in range(LAYERS):
+        for name in ('q_norm', 'k_norm'):
+            t[f'model.layers.{i}.self_attn.{name}.weight'] = np.ones(
+                HEAD_DIM, dtype=np.float32)
+    return t
+
+
+class QwenConversionTest(unittest.TestCase):
+    def convert(self, model_type, tensors, *extra_args):
+        """Returns (exit code, stderr, output file bytes or None)."""
+        with tempfile.TemporaryDirectory() as d:
+            save_file(tensors, os.path.join(d, 'model.safetensors'))
+            with open(os.path.join(d, 'config.json'), 'w') as f:
+                json.dump({
+                    'model_type': model_type,
+                    'vocab_size': VOCAB,
+                    'hidden_size': D_MODEL,
+                    'intermediate_size': D_FF,
+                    'num_hidden_layers': LAYERS,
+                    'num_attention_heads': HEADS,
+                    'num_key_value_heads': KV_HEADS,
+                }, f)
+            out = os.path.join(d, 'out.weed')
+            r = subprocess.run(
+                [sys.executable, HF_TO_WEED, '--model_dir', d,
+                 '--output', out, *extra_args],
+                capture_output=True, text=True)
+            data = None
+            if os.path.exists(out):
+                with open(out, 'rb') as f:
+                    data = f.read()
+            return r.returncode, r.stderr, data
+
+    def assert_refused(self, result, message):
+        code, err, data = result
+        self.assertEqual(code, 1, err)
+        self.assertIn(message, err)
+        self.assertNotIn('Traceback', err)
+        self.assertIsNone(data, 'a refused model must not leave a file')
+
+    def test_qwen2_is_converted(self):
+        tensors = qwen2_tensors()
+        code, err, data = self.convert('qwen2', tensors)
+        self.assertEqual(code, 0, err)
+        # Every weight is in the file (which also holds some metadata).
+        self.assertGreater(len(data), sum(t.nbytes for t in tensors.values()))
+
+    def test_qwen2_with_tied_embeddings_is_converted(self):
+        tensors = qwen2_tensors()
+        del tensors['lm_head.weight']
+        code, err, _ = self.convert('qwen2', tensors)
+        self.assertEqual(code, 0, err)
+
+    def test_qwen3_is_refused(self):
+        self.assert_refused(self.convert('qwen3', qwen3_tensors()),
+                            "model_type 'qwen3' is not supported")
+
+    def test_qwen3_is_refused_with_explicit_arch(self):
+        self.assert_refused(
+            self.convert('qwen3', qwen3_tensors(), '--arch', 'qwen'),
+            "model_type 'qwen3' is not supported")
+
+    def test_other_qwen_families_are_refused(self):
+        for model_type in ('qwen', 'qwen2_moe', 'qwen2_vl', 'qwen3_moe'):
+            with self.subTest(model_type):
+                self.assert_refused(
+                    self.convert(model_type, qwen2_tensors()),
+                    f"model_type '{model_type}' is not supported")
+
+    def test_unknown_tensors_are_refused(self):
+        # Query and key norms, whatever the config says the model is
+        self.assert_refused(self.convert('qwen2', qwen3_tensors()),
+                            'model.layers.0.self_attn.k_norm.weight')
+
+
+if __name__ == '__main__':
+    unittest.main()

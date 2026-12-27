@@ -145,21 +145,51 @@ class WeedModule:
         return WeedTensor(data, shape_ptr[:n], stride_ptr[:n], dtype_out, d_offset)
 
     # Drafted by (Anthropic) Claude, improved by Dan Strano (iteratively)
-    def train_step(self, input_ids, target_ids, learning_rate):
-        """
-        Single fine-tuning step.
-        input_ids: list[int] — token ids for input sequence
-        target_ids: list[int] — token ids for targets (typically input shifted by 1)
-        """
-        seq_len = len(input_ids)
+    def train_step(self, input_ids, target_ids, learning_rate, optimizer="sgd"):
+        """Applies a single fine-tuning step.
 
-        Weed.weed_lib.train_step(
+        Call this repeatedly to train over several steps. Adam keeps its
+        moments between calls, for as long as this module is loaded. (They are
+        not saved with the model.)
+
+        Args:
+            input_ids (list[int]): Token IDs for the input sequence
+            target_ids (list[int]): Token IDs for the targets (typically the
+                input shifted by 1), one for each input
+            learning_rate (float): Learning rate of this step
+            optimizer (str): "sgd" or "adam"
+
+        Returns:
+            The mean cross-entropy loss, from before the parameters are updated
+
+        Raises:
+            ValueError: Invalid optimizer, or input and target lengths differ.
+            RuntimeError: Weed C++ library raised an exception. (If the loss is
+                not finite, the parameters are left as they were.)
+        """
+        if optimizer == "sgd":
+            step = Weed.weed_lib.train_step
+        elif optimizer == "adam":
+            step = Weed.weed_lib.train_step_adam
+        else:
+            raise ValueError("WeedModule optimizer must be 'sgd' or 'adam'!")
+        if len(input_ids) != len(target_ids):
+            raise ValueError("WeedModule input_ids and target_ids must have the same length!")
+
+        loss = step(
             self.mid,
-            1,                                           # n: number of shape dims
-            WeedModule._ulonglong_byref([seq_len]),      # shape: [seq_len]
-            WeedModule._longlong_byref(input_ids),       # input_ids
-            len(target_ids),                             # n_target
-            WeedModule._longlong_byref(target_ids),      # target_ids
-            ctypes.c_double(learning_rate)               # learning_rate
+            1,                                             # n: number of shape dims
+            WeedModule._ulonglong_byref([len(input_ids)]), # shape: [seq_len]
+            WeedModule._longlong_byref(input_ids),         # input_ids
+            len(target_ids),                               # n_target
+            WeedModule._longlong_byref(target_ids),        # target_ids
+            learning_rate                                  # learning_rate
         )
+        self._throw_if_error()
+
+        return loss
+
+    def reset_adam(self):
+        """Discards the Adam moments, so the next Adam step starts fresh."""
+        Weed.weed_lib.reset_adam(self.mid)
         self._throw_if_error()

@@ -106,7 +106,7 @@ class WeedSystem:
             POINTER(c_double)
         ]
 
-        self.weed_lib.train_step.restype = None
+        self.weed_lib.train_step.restype = c_double
         self.weed_lib.train_step.argtypes = [
             c_ulonglong,
             c_ulonglong,
@@ -116,6 +116,12 @@ class WeedSystem:
             POINTER(c_longlong),
             c_double
         ]
+
+        self.weed_lib.train_step_adam.restype = c_double
+        self.weed_lib.train_step_adam.argtypes = self.weed_lib.train_step.argtypes
+
+        self.weed_lib.reset_adam.restype = None
+        self.weed_lib.reset_adam.argtypes = [c_ulonglong]
 
         self.weed_lib.reset_kv_cache.restype = None
         self.weed_lib.reset_kv_cache.argtypes = [c_ulonglong]
