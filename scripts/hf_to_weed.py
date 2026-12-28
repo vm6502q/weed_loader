@@ -901,7 +901,8 @@ def main():
                         help='Weight quantization bits (default: 0, for '
                              'float32). 8 is nearly lossless, at about a '
                              'quarter of the size. 4 is clearly lossy. '
-                             'Quantized models are only for inference')
+                             'Quantized models are only for inference '
+                             '(weed_to_weed.py converts them back)')
     parser.add_argument('--quant_rotation', default='unitary',
                         choices=list(ROTATIONS),
                         help='How weights are randomized before quantization: '

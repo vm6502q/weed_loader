@@ -90,6 +90,10 @@ def main():
     parser.add_argument('--max_len', type=int, default=256,
                         help='Longest training sequence, in tokens. Longer '
                              'examples are split. (default: 256)')
+    parser.add_argument('--weight_quant_bits', type=int, default=0,
+                        choices=[0, 4, 8],
+                        help='Quantize the tuned model to this many bits '
+                             '(default: 0, for float32)')
     parser.add_argument('--seed', type=int, default=0,
                         help='Seed for the order of examples (default: 0)')
     args = parser.parse_args()
@@ -117,6 +121,10 @@ def main():
     print(f"Loading model from: {args.model}")
     model = WeedModule(args.model)
     print("Model loaded.")
+    restored = model.dequantize()
+    if restored:
+        print(f"Restored {restored} quantized matrices to float32, to train "
+              "them.")
 
     rng = random.Random(args.seed)
     steps = args.epochs * len(sequences)
@@ -142,6 +150,11 @@ def main():
         else:
             print(f"Backing up model to: {backup}")
             shutil.copy2(args.model, backup)
+
+    if args.weight_quant_bits:
+        # (With a new seed. The original one would round the training away.)
+        model.quantize(args.weight_quant_bits)
+        print(f"Quantized the tuned model to {args.weight_quant_bits} bits.")
 
     print(f"Saving model to: {output}")
     model.save(output)
