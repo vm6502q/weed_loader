@@ -49,7 +49,7 @@ Qwen models need this much memory with 8-bit weights. (The embedding table stays
 
 The last three are mixtures of experts: each token uses only 8 of the 128 (or 256) experts in a layer. The experts run on the CPU, and the rest runs on the GPU.
 
-The text part of Qwen3.5, Qwen3.6 and Qwen3.8 models works too (`model_type` `qwen3_5` or `qwen3_5_moe`). Three of every four layers have linear attention there, whose memory stays the same size however long the text gets. It is for inference only. `--max_seq_len` sets the longest text, 40960 tokens by default. Images, and the extra layers that predict several tokens at once, are skipped. Without `--no_think`, these models can write a long "thinking" section before they answer, so raise `--max_new_tokens`.
+The text part of Qwen3.5, Qwen3.6 and Qwen3.8 models works too (`model_type` `qwen3_5` or `qwen3_5_moe`). Three of every four layers have linear attention there, whose memory stays the same size however long the text gets. `--max_seq_len` sets the longest text, 40960 tokens by default. Images, and the extra layers that predict several tokens at once, are skipped. Without `--no_think`, these models can write a long "thinking" section before they answer, so raise `--max_new_tokens`.
 
 Qwen4 models (`qwen4`, `qwen4_moe` or `qwen4_exp`) work in the same way. They also have a very large lookup table for sequences of two and three tokens, which would need as much memory as the rest of the model. It stays in the `.weed` file, on disk, and each token reads 16 short rows of it, so keep that file on a fast drive, and don't change it while the model is loaded. For Qwen4-35B-A3B, the download has 114 GB, and the `.weed` file with 8-bit weights has 60 GB. Past 2048 tokens, full attention only looks at the best matching groups of tokens, as these models were trained to do.
 
@@ -81,6 +81,16 @@ python3 scripts/fine_tuning.py --model model.weed --tokenizer path/to/hf_model -
 Each line of a `.jsonl` file is one example, like `{"text": "..."}` or `{"prompt": "...", "completion": "..."}`. Any other file is read as one long plain text. The optimizer is Adam, unless you pass `--optimizer sgd`.
 
 From Python, call `WeedModule.train_step(input_ids, target_ids, learning_rate, optimizer="adam")` repeatedly. It returns the loss from before each update. Adam's moments last as long as the loaded module, and they are not saved with it.
+
+Every supported Qwen design can be trained: Qwen2, Qwen3, the text part of Qwen3-VL, Qwen3.5 to Qwen3.8, and Qwen4, with or without mixtures of experts. These parts work differently in training:
+
+- An expert that gets no token in a step doesn't change in that step.
+- The lookup table of Qwen4 stays as it is, and so do the few weights that choose which tokens full attention looks at, because that choice has no gradient. (PyTorch doesn't train the latter either.)
+- Input embeddings and output layer are separate matrices in a `.weed` file, so they are tuned separately, even for models that share them.
+
+Training is in float32, so it takes much more memory than inference: with sequences of up to 256 tokens, roughly 3 times the size of the float32 `.weed` file with `--optimizer sgd`, and 5 to 6 times with Adam. For 64 GB of RAM, that means models of up to about 2 billion parameters with Adam. The larger mixtures of experts, like Qwen3.6-35B-A3B and Qwen4-35B-A3B, have over 130 GB of float32 weights alone. SGD needs a higher rate than Adam (try 1e-3 or 1e-4).
+
+`scripts/check_hf_training.py` compares gradients and training steps with PyTorch, on small random models of every design.
 
 ## Useful environment variables
 

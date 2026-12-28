@@ -20,11 +20,13 @@ except ImportError:
     sys.exit(1)
 
 def load_tokenizer(tokenizer_dir: str) -> Tokenizer:
-    """Load GPT-2 BPE tokenizer from a HuggingFace model directory."""
-    # Try tokenizer.json first (fast tokenizer)
-    tok_json = os.path.join(tokenizer_dir, 'tokenizer.json')
-    if os.path.exists(tok_json):
-        return Tokenizer.from_file(tok_json)
+    """Load the tokenizer from a HuggingFace model directory."""
+    # Try tokenizer.json first (fast tokenizer). Qwen4 repositories have it in
+    # a subdirectory.
+    for sub in ('', 'tokenizer-compat'):
+        tok_json = os.path.join(tokenizer_dir, sub, 'tokenizer.json')
+        if os.path.exists(tok_json):
+            return Tokenizer.from_file(tok_json)
     # Fall back to pretrained name if directory doesn't have tokenizer.json
     return Tokenizer.from_pretrained(tokenizer_dir)
 
