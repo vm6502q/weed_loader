@@ -23,6 +23,7 @@ import os
 import re
 import struct
 import sys
+from collections.abc import Mapping
 from pathlib import Path
 
 try:
@@ -78,6 +79,7 @@ class ModuleType:
     SWIGLU_T                      = 32
     QWEN_DECODER_LAYER_T          = 33
     MULTIHEAD_ATTENTION_QK_NORM_T = 34
+    QUANTIZED_LINEAR_T            = 35
 
 # StorageType enum — matches storage_type.hpp exactly.
 class StorageType:
@@ -164,8 +166,132 @@ def write_parameter(f, arr: np.ndarray, offset: int = 0, label: str = ''):
 # ---------------------------------------------------------------------------
 # Module writers — one function per ModuleType used in conversion
 # ---------------------------------------------------------------------------
+# Weight quantization, set from the CLI. (0 bits stores weights as float32.)
+WEIGHT_QUANT_BITS = 0
+WEIGHT_ROTATION = 1
+WEIGHT_SEED = 0
+
+# RotationType enum (mirrors seeded_rotation.hpp)
+ROTATIONS = {'none': 0, 'unitary': 1, 'hadamard': 2, 'haar': 3}
+# Mirrors QuantizedLinear::BLOCK
+QUANT_BLOCK = 64
+# Least mean squared error for a normal distribution, by bits
+QUANT_STEPS = {4: 0.3352, 8: 0.0308}
+
+def mt19937_64(seed):
+    """Raw output of C++ std::mt19937_64 (which numpy doesn't have)"""
+    mask = (1 << 64) - 1
+    mt = [seed & mask]
+    for i in range(1, 312):
+        mt.append((6364136223846793005 * (mt[-1] ^ (mt[-1] >> 62)) + i) & mask)
+    while True:
+        for i in range(312):
+            x = ((mt[i] & 0xFFFFFFFF80000000)
+                 | (mt[(i + 1) % 312] & 0x7FFFFFFF))
+            mt[i] = (mt[(i + 156) % 312] ^ (x >> 1)
+                     ^ (0xB5026F5AA96619E9 if x & 1 else 0))
+        for x in mt:
+            x ^= (x >> 29) & 0x5555555555555555
+            x ^= (x << 17) & 0x71D67FFFEDA60000
+            x ^= (x << 37) & 0xFFF7EEE000000000
+            yield x ^ (x >> 43)
+
+def rotation_matrix(rotation, seed, block):
+    """
+    The orthogonal matrix, R, of Weed's SeededRotation: "apply" is v @ R.
+    """
+    R = np.eye(block)
+    rng = mt19937_64(seed)
+    if rotation == ROTATIONS['hadamard']:
+        signs = np.array([-1.0 if next(rng) >> 63 else 1.0
+                          for _ in range(block)])
+        H = np.ones((1, 1))
+        while len(H) < block:
+            H = np.block([[H, H], [H, -H]])
+        R = signs[:, None] * H / np.sqrt(block)
+    elif rotation:
+        # Pairs of values are complex amplitudes, and each index bit of those
+        # is a qubit, with a random unitary of its own.
+        z = R[:, 0::2] + 1j * R[:, 1::2]
+        is_haar = rotation == ROTATIONS['haar']
+        if not is_haar:
+            z = z * np.exp([2j * np.pi * ((next(rng) >> 11) / 2.0**53)
+                            for _ in range(block // 2)])
+        s = 1
+        while s < (block // 2):
+            p = (next(rng) >> 11) / 2.0**53 if is_haar else 0.5
+            phi, lam = ((next(rng) >> 11) / 2.0**53 for _ in range(2))
+            phi, lam = 2 * np.pi * phi, 2 * np.pi * lam
+            c, n = np.sqrt(1 - p), np.sqrt(p)
+            z = z.reshape(block, -1, 2, s)
+            x, y = z[:, :, 0], z[:, :, 1]
+            z = np.stack([c * x - np.exp(1j * lam) * n * y,
+                          np.exp(1j * phi) * n * x
+                          + np.exp(1j * (phi + lam)) * c * y], axis=2)
+            s *= 2
+        z = z.reshape(block, -1)
+        R = np.stack([z.real, z.imag], axis=2).reshape(block, block)
+    return R
+
+def quantize_weight(weight, bits, rotation, seed):
+    """
+    Compress (out_features, in_features) weights, as Weed's QuantizedLinear.
+
+    Returns (scales, codes): float32, (out_features, blocks), and the packed
+    bytes, (out_features, blocks * QUANT_BLOCK * bits / 8).
+    """
+    out_f, in_f = weight.shape
+    blocks = -(-in_f // QUANT_BLOCK)
+    R = rotation_matrix(rotation, seed, QUANT_BLOCK).astype(np.float32)
+    half = 1 << (bits - 1)
+    scales = np.empty((out_f, blocks), np.float32)
+    codes = np.empty((out_f, blocks * QUANT_BLOCK * bits // 8), np.uint8)
+    # (In parts, to save memory)
+    for i in range(0, out_f, 4096):
+        w = np.asarray(weight[i:i + 4096], np.float32)
+        w = np.pad(w, ((0, 0), (0, blocks * QUANT_BLOCK - in_f)))
+        w = w.reshape(len(w), blocks, QUANT_BLOCK) @ R
+        rms = np.sqrt(np.mean(w * w, axis=2, keepdims=True))
+        # (Blocks of zeros are left with a scale of 0.)
+        step = np.where(rms > 0, rms * QUANT_STEPS[bits], 1)
+        q = np.clip(np.floor(w / step), -half, half - 1)
+        # The least-squares scale, given the codes
+        scales[i:i + 4096] = (np.sum((q + 0.5) * w, axis=2)
+                              / np.sum((q + 0.5) ** 2, axis=2))
+        q = q.astype(np.int8).view(np.uint8).reshape(len(w), -1)
+        if bits == 4:
+            q = (q[:, 0::2] & 15) | (q[:, 1::2] << 4)
+        codes[i:i + 4096] = q
+    return scales, codes
+
+def write_quantized_linear(f, weight: np.ndarray, bias=None, label=''):
+    """weight from HF: (out_features, in_features)"""
+    global WEIGHT_SEED
+    out_f, in_f = weight.shape
+    if DEBUG:
+        print(f" QUANTIZED_LINEAR @{f.tell():>10d}  in={in_f} out={out_f}  {label}")
+    scales, codes = quantize_weight(weight, WEIGHT_QUANT_BITS, WEIGHT_ROTATION,
+                                    WEIGHT_SEED)
+    write_module_type(f, ModuleType.QUANTIZED_LINEAR_T)
+    write_tcapint(f, in_f)
+    write_tcapint(f, out_f)
+    write_symint(f, WEIGHT_QUANT_BITS)
+    write_symint(f, WEIGHT_ROTATION)
+    w_uint64(f, WEIGHT_SEED)
+    f.write(scales.data)
+    f.write(codes.data)
+    has_bias = bias is not None
+    write_bool(f, has_bias)
+    if has_bias:
+        write_parameter(f, bias, label=f'{label}.bias')
+    # A different rotation for the next matrix
+    WEIGHT_SEED += 1
+
 def write_linear(f, weight: np.ndarray, bias=None, label=''):
     """weight from HF: (out_features, in_features) — Weed expects (in_features, out_features)."""
+    if WEIGHT_QUANT_BITS:
+        write_quantized_linear(f, weight, bias, label)
+        return
     weight = weight.T   # (in_features, out_features)
     in_f, out_f = weight.shape
     if DEBUG:
@@ -682,9 +808,28 @@ def normalise_config(raw, arch, mask_val):
     else:
         raise ValueError(f"Unsupported arch: {arch}")
 
+# Safetensors loader — returns a mapping of key → np.ndarray (float32)
 # ---------------------------------------------------------------------------
-# Safetensors loader — returns dict of key → np.ndarray (float32)
-# ---------------------------------------------------------------------------
+class LazyTensors(Mapping):
+    """
+    Reads each tensor from disk when it is used, so that the whole checkpoint
+    never has to fit in memory as float32.
+    """
+    def __init__(self):
+        self.files = {}  # key -> open safetensors file
+
+    def __getitem__(self, key):
+        t = self.files[key].get_tensor(key)
+        if 'bfloat16' in str(t.dtype):
+            t = t.astype(ml_dtypes.bfloat16, copy=False)
+        return t.astype(np.float32)
+
+    def __iter__(self):
+        return iter(self.files)
+
+    def __len__(self):
+        return len(self.files)
+
 def load_safetensors(model_dir: Path):
     # If a sharding index exists, use it to find the actual shard files.
     index_path = model_dir / 'model.safetensors.index.json'
@@ -706,19 +851,16 @@ def load_safetensors(model_dir: Path):
         if not st_files:
             raise FileNotFoundError(f"No .safetensors files found in {model_dir}")
 
-    tensors = {}
+    tensors = LazyTensors()
     for st_path in st_files:
-        print(f"  Loading {st_path.name} ...")
+        print(f"  Opening {st_path.name} ...")
         try:
-            with safe_open(str(st_path), framework='numpy') as f:
-                for key in f.keys():
-                    t = f.get_tensor(key)
-                    if 'bfloat16' in str(t.dtype):
-                        if not HAS_ML_DTYPES:
-                            raise RuntimeError(f"{key} is bfloat16")
-                        tensors[key] = t.astype(ml_dtypes.bfloat16, copy=False).astype(np.float32)
-                    else:
-                        tensors[key] = t.astype(np.float32)
+            st = safe_open(str(st_path), framework='numpy')
+            for key in st.keys():
+                dtype = st.get_slice(key).get_dtype()
+                if (dtype == 'BF16') and not HAS_ML_DTYPES:
+                    raise RuntimeError(f"{key} is bfloat16")
+                tensors.files[key] = st
         except Exception as e:
             # (A model with missing weights would be useless.)
             hint = ("" if HAS_ML_DTYPES else
@@ -729,7 +871,7 @@ def load_safetensors(model_dir: Path):
     if not tensors:
         raise RuntimeError("No tensors loaded — check model directory contents.")
 
-    print(f"Loaded {len(tensors)} tensors from {len(st_files)} safetensors file(s).")
+    print(f"Found {len(tensors)} tensors in {len(st_files)} safetensors file(s).")
     return tensors
 
 # ---------------------------------------------------------------------------
@@ -754,16 +896,38 @@ def main():
                              'stores keys and values exactly; e.g. 4 saves '
                              'memory, but it is lossy, and outputs will no '
                              'longer match the reference implementation)')
+    parser.add_argument('--weight_quant_bits', type=int, default=0,
+                        choices=[0, 4, 8],
+                        help='Weight quantization bits (default: 0, for '
+                             'float32). 8 is nearly lossless, at about a '
+                             'quarter of the size. 4 is clearly lossy. '
+                             'Quantized models are only for inference')
+    parser.add_argument('--quant_rotation', default='unitary',
+                        choices=list(ROTATIONS),
+                        help='How weights are randomized before quantization: '
+                             'by seeded, random phases and local unitaries '
+                             '(default), by random signs and a Hadamard '
+                             'transform, or by Haar-random local unitaries '
+                             '(less reliable). All of them are stored as '
+                             'nothing but a seed')
+    parser.add_argument('--quant_seed', type=int, default=0,
+                        help='Seed for randomizing the weights (default: 0)')
     parser.add_argument('--debug', action='store_true',
                         help='Print file offsets and shapes for every parameter written')
     args = parser.parse_args()
 
     global DEBUG, KV_QUANT_BITS
+    global WEIGHT_QUANT_BITS, WEIGHT_ROTATION, WEIGHT_SEED
     if args.debug:
         DEBUG = True
     if (args.kv_quant_bits < 0) or (args.kv_quant_bits > 16):
         parser.error("--kv_quant_bits must be between 0 and 16")
     KV_QUANT_BITS = args.kv_quant_bits
+    if not 0 <= args.quant_seed < (1 << 63):
+        parser.error("--quant_seed must be between 0 and 2^63 - 1")
+    WEIGHT_QUANT_BITS = args.weight_quant_bits
+    WEIGHT_ROTATION = ROTATIONS[args.quant_rotation]
+    WEIGHT_SEED = args.quant_seed
 
     model_dir = Path(args.model_dir)
 
@@ -814,13 +978,17 @@ def main():
         check_qwen_tensors(tensors, model_type, config['n_layer'])
 
     output_path = Path(args.output)
-    with open(output_path, 'wb') as f:
+    # (An interrupted conversion never leaves a partial file under this name.)
+    part_path = Path(args.output + '.part')
+    with open(part_path, 'wb') as f:
         if arch == 'gpt2':
             write_gpt2_model(f, tensors, config)
         elif arch == 'bert':
             write_bert_model(f, tensors, config)
         elif arch == 'qwen':
             write_qwen_model(f, tensors, config)
+
+    os.replace(part_path, output_path)
 
     size_mb = output_path.stat().st_size / (1024 * 1024)
     print(f"Written: {output_path}  ({size_mb:.1f} MB)")

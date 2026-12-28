@@ -19,6 +19,10 @@ import unittest
 import numpy as np
 from safetensors.numpy import save_file
 
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                os.pardir, 'scripts'))
+import hf_to_weed
+
 HF_TO_WEED = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                           os.pardir, 'scripts', 'hf_to_weed.py')
 
@@ -121,6 +125,16 @@ class QwenConversionTest(unittest.TestCase):
             if k.endswith(('q_norm.weight', 'k_norm.weight')):
                 self.assertIn(v.tobytes(), data, k)
 
+    def test_quantized_weights_are_converted(self):
+        tensors = qwen3_tensors()
+        sizes = []
+        for bits in ('0', '8', '4'):
+            code, err, data = self.convert('qwen3', tensors,
+                                           '--weight_quant_bits', bits)
+            self.assertEqual(code, 0, err)
+            sizes.append(len(data))
+        self.assertGreater(sizes[1], sizes[2])
+
     def test_qwen3_without_its_norms_is_refused(self):
         self.assert_refused(self.convert('qwen3', qwen2_tensors()),
                             '0 query and key norms')
@@ -149,6 +163,41 @@ class QwenConversionTest(unittest.TestCase):
     def test_qwen2_with_unexpected_norms_is_refused(self):
         self.assert_refused(self.convert('qwen2', qwen3_tensors()),
                             '4 query and key norms')
+
+
+
+class WeightQuantizationTest(unittest.TestCase):
+    def test_rotation_matches_weed(self):
+        # The same constants are in Weed's test_seeded_rotation_is_portable.
+        R = hf_to_weed.rotation_matrix(hf_to_weed.ROTATIONS['unitary'], 1, 8)
+        np.testing.assert_allclose(R[0], [0.3332949, 0.3727124, -0.4977139, 0.0477586, -0.3957912, -0.3055312,
+                                          0.4806060, -0.1379052], atol=1e-6)
+
+    def test_rotations_are_orthogonal(self):
+        for name, t in hf_to_weed.ROTATIONS.items():
+            R = hf_to_weed.rotation_matrix(t, 5, 64)
+            np.testing.assert_allclose(R @ R.T, np.eye(64), atol=1e-12,
+                                       err_msg=name)
+
+    def test_weights_survive(self):
+        w = np.random.default_rng(2).standard_normal((7, 100))
+        w = w.astype(np.float32)
+        w[3] = 0
+        for name, t in hf_to_weed.ROTATIONS.items():
+            R = hf_to_weed.rotation_matrix(t, 5, 64)
+            for bits, limit in ((4, 0.13), (8, 0.012)):
+                scales, codes = hf_to_weed.quantize_weight(w, bits, t, 5)
+                self.assertEqual(codes.shape, (7, 128 * bits // 8))
+                if bits == 4:
+                    codes = np.stack([codes & 15, codes >> 4], axis=2)
+                    q = ((codes.reshape(7, -1) ^ 8).astype(int) - 8)
+                else:
+                    q = codes.view(np.int8)
+                v = (q.reshape(7, 2, 64) + 0.5) * scales[:, :, None]
+                v = (v @ R.T).reshape(7, 128)[:, :100]
+                error = np.linalg.norm(v - w) / np.linalg.norm(w)
+                self.assertLess(error, limit, (name, bits))
+                self.assertTrue((v[3] == 0).all())
 
 
 if __name__ == '__main__':
