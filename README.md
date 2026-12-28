@@ -45,10 +45,15 @@ Qwen models need this much memory with 8-bit weights. (The embedding table stays
 | Qwen3-14B | 13.8 GiB | 16.7 GiB |
 | Qwen3-30B-A3B | 1.2 GiB | 31.1 GiB |
 | Qwen3.6-35B-A3B | 1.9 GiB | 35.7 GiB |
+| Qwen4-35B-A3B | 2.1 GiB | 36.6 GiB |
 
-The last two are mixtures of experts: each token uses only 8 of the 128 (or 256) experts in a layer. The experts run on the CPU, and the rest runs on the GPU.
+The last three are mixtures of experts: each token uses only 8 of the 128 (or 256) experts in a layer. The experts run on the CPU, and the rest runs on the GPU.
 
 The text part of Qwen3.5, Qwen3.6 and Qwen3.8 models works too (`model_type` `qwen3_5` or `qwen3_5_moe`). Three of every four layers have linear attention there, whose memory stays the same size however long the text gets. It is for inference only. `--max_seq_len` sets the longest text, 40960 tokens by default. Images, and the extra layers that predict several tokens at once, are skipped. Without `--no_think`, these models can write a long "thinking" section before they answer, so raise `--max_new_tokens`.
+
+Qwen4 models (`qwen4`, `qwen4_moe` or `qwen4_exp`) work in the same way. They also have a very large lookup table for sequences of two and three tokens, which would need as much memory as the rest of the model. It stays in the `.weed` file, on disk, and each token reads 16 short rows of it, so keep that file on a fast drive, and don't change it while the model is loaded. For Qwen4-35B-A3B, the download has 114 GB, and the `.weed` file with 8-bit weights has 60 GB. Past 2048 tokens, full attention only looks at the best matching groups of tokens, as these models were trained to do.
+
+The text part of Qwen3-VL models (`qwen3_vl` or `qwen3_vl_moe`) is converted like Qwen3.
 
 When the next matrix would leave less than a twelfth of the GPU memory free, it stays on the CPU, which is slower. `WEED_MAX_ALLOC_MB` sets a lower limit than the whole GPU memory (one value for each OpenCL device, separated by commas). Set the environment variable `WEED_QUANTIZED_DEVICE=cpu` to keep quantized matrices off the GPU.
 

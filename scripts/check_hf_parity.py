@@ -106,6 +106,74 @@ def make_random_qwen3_moe(out_dir, seed):
     return model
 
 
+def make_random_qwen3_vl(out_dir, seed, experts=False):
+    # (Only the text part)
+    torch.manual_seed(seed)
+    settings = dict(
+        vocab_size=97, hidden_size=48, intermediate_size=80,
+        num_hidden_layers=3, num_attention_heads=4, num_key_value_heads=2,
+        head_dim=16, max_position_embeddings=64, rms_norm_eps=1e-6,
+        attention_dropout=0.0, tie_word_embeddings=False,
+        rope_parameters={'rope_type': 'default', 'rope_theta': 10000.0,
+                         'mrope_section': [4, 2, 2]})
+    vision = dict(depth=1, hidden_size=16, intermediate_size=16, num_heads=2,
+                  out_hidden_size=48, deepstack_visual_indexes=[0])
+    if experts:
+        settings.update(moe_intermediate_size=20, num_experts=8,
+                        num_experts_per_tok=3, decoder_sparse_step=1)
+        model = transformers.Qwen3VLMoeForConditionalGeneration(
+            transformers.Qwen3VLMoeConfig(text_config=settings,
+                                       vision_config=vision)).eval()
+    else:
+        model = transformers.Qwen3VLForConditionalGeneration(
+            transformers.Qwen3VLConfig(text_config=settings,
+                                       vision_config=vision)).eval()
+    randomize(model, 6.0)
+    model.save_pretrained(out_dir)
+    return model
+
+
+def make_random_qwen3_vl_moe(out_dir, seed):
+    return make_random_qwen3_vl(out_dir, seed, experts=True)
+
+
+def make_random_qwen4_moe(out_dir, seed):
+    torch.manual_seed(seed)
+    config = transformers.Qwen4MoeTextConfig(
+        vocab_size=97, hidden_size=48, num_hidden_layers=5,
+        num_attention_heads=4, num_key_value_heads=2, head_dim=16,
+        linear_num_key_heads=2, linear_num_value_heads=6,
+        linear_key_head_dim=8, linear_value_head_dim=12,
+        moe_intermediate_size=24, shared_expert_intermediate_size=20,
+        num_experts=8, num_experts_per_tok=3, output_gate_type='sigmoid',
+        hc_count=3, hc_lowrank=20, ple_layer_ids=[2], ple_embed_dim=32,
+        heads_per_ngram=2, ngram_vocab_size_base=500, split_ngram_parts=12,
+        make_ngram_vocab_size_divisible_by=24, eos_token_id=5,
+        # A budget this small hides some of the earlier tokens from most tokens.
+        # (With fewer heads, several groups can have a score of exactly 0, and
+        # it isn't defined which of those are chosen.)
+        indexer_n_heads=8, indexer_head_dim=12, indexer_budget=4,
+        indexer_compress_ratio=2,
+        max_position_embeddings=64, rms_norm_eps=1e-6, attention_dropout=0.0,
+        tie_word_embeddings=False,
+        rope_parameters={'rope_type': 'default', 'rope_theta': 10000.0,
+                         'partial_rotary_factor': 0.5,
+                         'mrope_section': [2, 1, 1]})
+    model = transformers.Qwen4MoeForCausalLM(config).eval()
+    with torch.no_grad():
+        for name, p in model.named_parameters():
+            if name.endswith('A_log'):
+                p.copy_(torch.rand_like(p) * 2 - 2)
+            elif p.dim() == 1:
+                p.add_(0.3 * torch.randn_like(p))
+            elif 'conv1d' in name:
+                p.copy_(0.3 * torch.randn_like(p))
+            else:
+                p.mul_(6.0)
+    model.save_pretrained(out_dir)
+    return model
+
+
 def make_random_qwen3_5(out_dir, seed, experts=False):
     torch.manual_seed(seed)
     settings = dict(
@@ -259,7 +327,7 @@ def main():
         description='Check Weed inference against the HuggingFace reference.')
     parser.add_argument('--model_dir', default=None,
                         help='HuggingFace checkpoint directory (default: use '
-                             'small randomly-initialized GPT-2, Qwen2 and Qwen3)')
+                             'small randomly-initialized GPT-2 and Qwen models)')
     parser.add_argument('--num_tokens', type=int, default=12,
                         help='Length of the random token sequence')
     parser.add_argument('--seed', type=int, default=0)
@@ -274,7 +342,7 @@ def main():
     if args.model_dir is not None:
         hf_model = transformers.AutoModelForCausalLM.from_pretrained(
             args.model_dir).eval()
-        vocab = hf_model.config.vocab_size
+        vocab = hf_model.config.get_text_config().vocab_size
         ids = rng.integers(0, vocab, size=args.num_tokens).tolist()
         ref = hf_logits(hf_model, ids)
         del hf_model  # Don't hold two copies of a large model.
@@ -287,11 +355,17 @@ def main():
                             make_random_qwen3_moe),
                            ('Qwen3.5 (random weights)', make_random_qwen3_5),
                            ('Qwen3.5 MoE (random weights)',
-                            make_random_qwen3_5_moe)):
+                            make_random_qwen3_5_moe),
+                           ('Qwen3-VL text (random weights)',
+                            make_random_qwen3_vl),
+                           ('Qwen3-VL MoE text (random weights)',
+                            make_random_qwen3_vl_moe),
+                           ('Qwen4 MoE (random weights)',
+                            make_random_qwen4_moe)):
             with tempfile.TemporaryDirectory() as d:
                 hf_model = make(d, args.seed)
-                ids = rng.integers(0, hf_model.config.vocab_size,
-                                   size=args.num_tokens).tolist()
+                vocab = hf_model.config.get_text_config().vocab_size
+                ids = rng.integers(0, vocab, size=args.num_tokens).tolist()
                 ref = hf_logits(hf_model, ids)
                 ok = check(name, ref, d, ids, args.tol) and ok
 

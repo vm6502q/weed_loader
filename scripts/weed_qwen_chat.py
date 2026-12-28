@@ -180,30 +180,53 @@ def load_tokenizer(tokenizer_dir: str) -> Tokenizer:
     return Tokenizer.from_pretrained(tokenizer_dir)
 
 
+def find_tokenizer_dir(tokenizer_dir: str) -> str:
+    """Qwen4 repositories have their tokenizer.json in a subdirectory."""
+    import os
+    compat = os.path.join(tokenizer_dir, 'tokenizer-compat')
+    if (os.path.exists(os.path.join(compat, 'tokenizer.json')) and
+            not os.path.exists(os.path.join(tokenizer_dir, 'tokenizer.json'))):
+        return compat
+    return tokenizer_dir
+
+
 def get_eos_token_ids(tokenizer: Tokenizer) -> list[int]:
     """The end of a turn, and the end of a text (these ids vary by family)"""
     ids = [tokenizer.token_to_id(t) for t in ('<|im_end|>', '<|endoftext|>')]
     return [i for i in ids if i is not None]
 
 
-def opens_thinking(tokenizer_dir: str) -> bool:
-    """
-    Whether the model's chat template starts the "thinking" section of an
-    answer, as it does since Qwen3.5. (Qwen3 starts it by itself.)
-    """
+def load_chat_template(tokenizer_dir: str) -> str:
     import os
     import json
     path = os.path.join(tokenizer_dir, 'chat_template.jinja')
     if os.path.exists(path):
         with open(path, encoding='utf-8') as f:
-            template = f.read()
-    else:
-        path = os.path.join(tokenizer_dir, 'tokenizer_config.json')
-        if not os.path.exists(path):
-            return False
-        with open(path, encoding='utf-8') as f:
-            template = json.load(f).get('chat_template') or ''
-    return "{{- '<think>\\n' }}" in template
+            return f.read()
+    path = os.path.join(tokenizer_dir, 'tokenizer_config.json')
+    if not os.path.exists(path):
+        return ''
+    with open(path, encoding='utf-8') as f:
+        return json.load(f).get('chat_template') or ''
+
+
+def chat_format(template: str, no_think: bool) -> tuple[str, str]:
+    """
+    What the model's chat template puts before the first message, and at the
+    start of an answer
+    """
+    if 'Reasoning effort is set to' in template:
+        # Qwen4
+        effort = 'off' if no_think else 'high'
+        return (f"<|im_start|>system\nReasoning effort is set to {effort}."
+                "<|im_end|>\n",
+                "<think></think>" if no_think else "<think>")
+    # (An empty thinking section is how Qwen's own templates turn it off.)
+    if no_think:
+        return "", "<think>\n\n</think>\n\n"
+    # Since Qwen3.5, the template starts the "thinking" section of an answer.
+    # (Qwen3 starts it by itself.)
+    return "", "<think>\n" if "{{- '<think>\\n' }}" in template else ""
 
 
 # ---------------------------------------------------------------------------
@@ -235,10 +258,12 @@ def main():
     if args.seed is not None:
         random.seed(args.seed)
 
-    print(f"Loading tokenizer from: {args.tokenizer}")
-    tokenizer = load_tokenizer(args.tokenizer)
+    tokenizer_dir = find_tokenizer_dir(args.tokenizer)
+    print(f"Loading tokenizer from: {tokenizer_dir}")
+    tokenizer = load_tokenizer(tokenizer_dir)
     eos_token_ids = get_eos_token_ids(tokenizer)
-    thinking_start = "<think>\n" if opens_thinking(args.tokenizer) else ""
+    chat_start, answer_start = chat_format(load_chat_template(tokenizer_dir),
+                                           args.no_think)
 
     print(f"Loading model from: {args.model}")
     model = WeedModule(args.model)
@@ -246,14 +271,12 @@ def main():
 
     def format_prompt(text: str, chat: bool) -> str:
         """Optionally wrap in Qwen chat template."""
-        # (An empty thinking section is how Qwen's own templates turn it off.)
-        start = ("<think>\n\n</think>\n\n" if args.no_think
-                 else thinking_start)
         if not chat:
             return text
-        return (f"<|im_start|>system\nYou are a helpful assistant.<|im_end|>\n"
+        return (f"{chat_start}"
+                f"<|im_start|>system\nYou are a helpful assistant.<|im_end|>\n"
                 f"<|im_start|>user\n{text}<|im_end|>\n"
-                f"<|im_start|>assistant\n{start}")
+                f"<|im_start|>assistant\n{answer_start}")
 
     interactive = args.prompt is None
     prompt = format_prompt('Hello' if interactive else args.prompt, args.chat)
