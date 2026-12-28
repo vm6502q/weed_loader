@@ -132,7 +132,7 @@ jobs:
           python -m venv venv
           source venv/bin/activate
           pip3 install --upgrade wheel setuptools
-          git clone https://github.com/unitaryfund/qrack.git; cd qrack; git checkout d199dbf88cfbe68623e8731e2771e209f8064f5d
+          git clone https://github.com/unitaryfund/qrack.git; cd qrack; git checkout 86d3637885949800c2d60e8f8281a496463f4061
           mkdir -p build; cd build
           cmake -DCMAKE_POSITION_INDEPENDENT_CODE=ON -DCPP_STD=20 -DENABLE_OPENCL=OFF -DENABLE_RDRAND=OFF -DENABLE_COMPLEX_X2=OFF -DENABLE_SSE3=OFF -DQBCAPPOW=8 ..
           make qrack_pinvoke
