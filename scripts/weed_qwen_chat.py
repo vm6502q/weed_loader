@@ -52,7 +52,12 @@ def top_p_sample(logits: np.ndarray, top_p: float = 0.9,
     scaled = logits / temperature
     probs = np.exp(scaled - scaled.max())
     probs /= probs.sum()
-    order = np.argsort(-probs)
+    # Sorting the whole vocabulary would be slow. The likely tokens are nearly
+    # always enough.
+    order = np.flatnonzero(probs >= 1e-4 * probs.max())
+    if probs[order].sum() < top_p:
+        order = np.arange(len(probs))
+    order = order[np.argsort(-probs[order])]
     cumulative = np.cumsum(probs[order])
     # The fewest tokens that add up to at least top_p
     n = min(int(np.searchsorted(cumulative, top_p)) + 1, len(order))
@@ -131,7 +136,7 @@ def generate(model: WeedModule,
         for _ in range(max_new_tokens):
             t = WeedTensor(data=next_input, shape=[len(next_input)],
                            stride=[1], dtype=DType.INT, offset=0)
-            logits = last_position_logits(model.forward(t))
+            logits = last_position_logits(model.forward(t, as_list=False))
 
             if greedy_decode or temperature == 0.0:
                 next_token = greedy(logits)
