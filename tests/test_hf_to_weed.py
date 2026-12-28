@@ -66,6 +66,21 @@ def qwen3_tensors():
     return t
 
 
+def qwen3_moe_tensors(experts=3):
+    t = {k: v for k, v in qwen3_tensors().items() if '.mlp.' not in k}
+    rng = np.random.default_rng(3)
+    for i in range(LAYERS):
+        p = f'model.layers.{i}.mlp'
+        shapes = {f'{p}.gate.weight': (experts, D_MODEL)}
+        for e in range(experts):
+            for name in ('gate', 'up'):
+                shapes[f'{p}.experts.{e}.{name}_proj.weight'] = (D_FF, D_MODEL)
+            shapes[f'{p}.experts.{e}.down_proj.weight'] = (D_MODEL, D_FF)
+        for k, shape in shapes.items():
+            t[k] = rng.standard_normal(shape).astype(np.float32)
+    return t
+
+
 class QwenConversionTest(unittest.TestCase):
     def convert(self, model_type, tensors, *extra_args, **extra_config):
         """Returns (exit code, stderr, output file bytes or None)."""
@@ -139,6 +154,27 @@ class QwenConversionTest(unittest.TestCase):
         self.assert_refused(self.convert('qwen3', qwen2_tensors()),
                             '0 query and key norms')
 
+    def test_qwen3_moe_is_converted(self):
+        tensors = qwen3_moe_tensors()
+        config = {'num_experts': 3, 'num_experts_per_tok': 2,
+                  'norm_topk_prob': True}
+        code, err, data = self.convert('qwen3_moe', tensors, **config)
+        self.assertEqual(code, 0, err)
+        self.assertGreater(len(data), sum(t.nbytes for t in tensors.values()))
+        # The router keeps full precision in a quantized model.
+        code, err, data = self.convert('qwen3_moe', tensors,
+                                       '--weight_quant_bits', '8', **config)
+        self.assertEqual(code, 0, err)
+        for i in range(LAYERS):
+            router = tensors[f'model.layers.{i}.mlp.gate.weight']
+            self.assertIn(router.tobytes(), data)
+
+    def test_experts_in_some_layers_are_refused(self):
+        self.assert_refused(
+            self.convert('qwen3_moe', qwen3_moe_tensors(), num_experts=3,
+                         num_experts_per_tok=2, decoder_sparse_step=2),
+            'only some of its layers')
+
     def test_rope_scaling_is_refused(self):
         self.assert_refused(
             self.convert('qwen2', qwen2_tensors(),
@@ -146,7 +182,7 @@ class QwenConversionTest(unittest.TestCase):
             "RoPE scaling of type 'yarn'")
 
     def test_other_qwen_families_are_refused(self):
-        for model_type in ('qwen', 'qwen2_moe', 'qwen2_vl', 'qwen3_moe',
+        for model_type in ('qwen', 'qwen2_moe', 'qwen2_vl', 'qwen4_moe',
                            'qwen3_5'):
             with self.subTest(model_type):
                 self.assert_refused(

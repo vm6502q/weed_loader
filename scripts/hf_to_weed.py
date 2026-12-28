@@ -14,7 +14,7 @@ Usage:
     python3 hf_to_weed.py --model_dir <path_to_hf_model> --output <output.weed> --arch gpt2
     python3 hf_to_weed.py --list_keys --model_dir <path_to_hf_model>
 
-Supported architectures: gpt2, qwen (Qwen2, Qwen2.5 and Qwen3 dense text models)
+Supported architectures: gpt2, qwen (Qwen2, Qwen2.5 and Qwen3 text models)
 """
 
 import argparse
@@ -80,6 +80,7 @@ class ModuleType:
     QWEN_DECODER_LAYER_T          = 33
     MULTIHEAD_ATTENTION_QK_NORM_T = 34
     QUANTIZED_LINEAR_T            = 35
+    MIXTURE_OF_EXPERTS_T          = 36
 
 # StorageType enum — matches storage_type.hpp exactly.
 class StorageType:
@@ -287,9 +288,9 @@ def write_quantized_linear(f, weight: np.ndarray, bias=None, label=''):
     # A different rotation for the next matrix
     WEIGHT_SEED += 1
 
-def write_linear(f, weight: np.ndarray, bias=None, label=''):
+def write_linear(f, weight: np.ndarray, bias=None, label='', quantize=True):
     """weight from HF: (out_features, in_features) — Weed expects (in_features, out_features)."""
-    if WEIGHT_QUANT_BITS:
+    if WEIGHT_QUANT_BITS and quantize:
         write_quantized_linear(f, weight, bias, label)
         return
     weight = weight.T   # (in_features, out_features)
@@ -549,10 +550,6 @@ def write_qwen_transformer_layer(f, tensors, layer_idx, config, mask_val):
     W_o = tensors[f'{pfx}.self_attn.o_proj.weight']
     b_o = tensors.get(f'{pfx}.self_attn.o_proj.bias')
 
-    gate_w = tensors[f'{pfx}.mlp.gate_proj.weight']
-    up_w   = tensors[f'{pfx}.mlp.up_proj.weight']
-    down_w = tensors[f'{pfx}.mlp.down_proj.weight']
-
     ln1_g = tensors[f'{pfx}.input_layernorm.weight']
     ln2_g = tensors[f'{pfx}.post_attention_layernorm.weight']
 
@@ -572,7 +569,13 @@ def write_qwen_transformer_layer(f, tensors, layer_idx, config, mask_val):
                            mask_val=mask_val,
                            q_norm=tensors.get(f'{pfx}.self_attn.q_norm.weight'),
                            k_norm=tensors.get(f'{pfx}.self_attn.k_norm.weight'))
-    write_swiglu(f, gate_w, up_w, down_w, label=f'{pfx}.mlp')
+    if config.get('num_experts'):
+        write_mixture_of_experts(f, tensors, f'{pfx}.mlp', config)
+    else:
+        write_swiglu(f, tensors[f'{pfx}.mlp.gate_proj.weight'],
+                     tensors[f'{pfx}.mlp.up_proj.weight'],
+                     tensors[f'{pfx}.mlp.down_proj.weight'],
+                     label=f'{pfx}.mlp')
     write_rmsnorm(f, ln1_g, eps, label=f'{pfx}.input_layernorm')
     write_rmsnorm(f, ln2_g, eps, label=f'{pfx}.post_attention_layernorm')
 
@@ -611,7 +614,25 @@ def write_swiglu(f, gate_w: np.ndarray, up_w: np.ndarray,
     write_linear(f, up_w,   None, label=f'{label}.up_proj')
     write_linear(f, down_w, None, label=f'{label}.down_proj')
 
-QWEN_MODEL_TYPES = ('qwen2', 'qwen3')
+def write_mixture_of_experts(f, tensors, pfx, config):
+    """The sparse feed-forward part of a Qwen3 MoE layer"""
+    if DEBUG:
+        print(f" MIXTURE_OF_EXPERTS @{f.tell():>10d}  {pfx}")
+    write_module_type(f, ModuleType.MIXTURE_OF_EXPERTS_T)
+    write_tcapint(f, config['d_model'])
+    write_tcapint(f, config['experts_per_token'])
+    write_bool(f, config['is_moe_normalized'])
+    write_tcapint(f, config['num_experts'])
+    # (The router is tiny, and it decides everything else.)
+    write_linear(f, tensors[f'{pfx}.gate.weight'], None, label=f'{pfx}.gate',
+                 quantize=False)
+    for i in range(config['num_experts']):
+        e = f'{pfx}.experts.{i}'
+        write_swiglu(f, tensors[f'{e}.gate_proj.weight'],
+                     tensors[f'{e}.up_proj.weight'],
+                     tensors[f'{e}.down_proj.weight'], label=e)
+
+QWEN_MODEL_TYPES = ('qwen2', 'qwen3', 'qwen3_moe')
 
 # Every tensor that write_qwen_model() writes to the Weed file
 QWEN_TENSOR_PATTERN = re.compile(
@@ -619,22 +640,33 @@ QWEN_TENSOR_PATTERN = re.compile(
     r'|model\.layers\.\d+\.('
     r'self_attn\.[qkvo]_proj\.(weight|bias)'
     r'|self_attn\.[qk]_norm\.weight'
-    r'|mlp\.(gate|up|down)_proj\.weight'
+    r'|mlp\.(experts\.\d+\.)?(gate|up|down)_proj\.weight'
+    r'|mlp\.gate\.weight'
     r'|(input|post_attention)_layernorm\.weight)'
     r'|model\.norm\.weight'
     r'|lm_head\.weight')
 
 def check_qwen_model_type(model_type):
     """
-    Weed's Qwen decoder layer covers the Qwen2 (and Qwen2.5) and dense Qwen3
-    designs. Other Qwen families add parts that it lacks, like experts, vision,
-    or the linear attention of Qwen3.5.
+    Weed's Qwen decoder layer covers the Qwen2 (and Qwen2.5) and Qwen3 designs,
+    the latter also with a mixture of experts. Other Qwen families add parts
+    that it lacks, like vision, or the linear attention of Qwen3.5 and later.
     """
     if ('qwen' in model_type) and (model_type not in QWEN_MODEL_TYPES):
         sys.exit(f"ERROR: model_type '{model_type}' is not supported. Weed "
-                 "can only represent Qwen2, Qwen2.5 and dense Qwen3 text "
-                 "models (model_type 'qwen2' or 'qwen3'). Nothing was "
+                 "can only represent Qwen2, Qwen2.5 and Qwen3 text models "
+                 "(model_type 'qwen2', 'qwen3' or 'qwen3_moe'). Nothing was "
                  "written.")
+
+def check_qwen_experts(raw_config):
+    """
+    Refuse a mixture of experts in only some of the layers (which no released
+    Qwen3 model has).
+    """
+    if ((raw_config.get('decoder_sparse_step', 1) != 1)
+            or raw_config.get('mlp_only_layers')):
+        sys.exit("ERROR: a model with experts in only some of its layers is "
+                 "not supported. Nothing was written.")
 
 def check_qwen_rope(raw_config):
     """
@@ -666,7 +698,7 @@ def check_qwen_tensors(tensors, model_type, n_layer):
                  "Nothing was written.")
     norms = sum(1 for k in tensors if k.endswith(('.q_norm.weight',
                                                   '.k_norm.weight')))
-    expected = 2 * n_layer if model_type == 'qwen3' else 0
+    expected = 2 * n_layer if model_type.startswith('qwen3') else 0
     if norms != expected:
         sys.exit(f"ERROR: this checkpoint has {norms} query and key norms, "
                  f"but a '{model_type}' model of {n_layer} layers has "
@@ -799,6 +831,11 @@ def normalise_config(raw, arch, mask_val):
             'head_dim':                raw.get('head_dim',
                                                raw['hidden_size'] // raw['num_attention_heads']),
             'layer_norm_eps':          raw.get('rms_norm_eps', 1e-6),
+            # (0 for a dense model. The key depends on the transformers version.)
+            'num_experts':             raw.get('num_experts',
+                                               raw.get('num_local_experts', 0)),
+            'experts_per_token':       raw.get('num_experts_per_tok', 0),
+            'is_moe_normalized':       raw.get('norm_topk_prob', False),
             # (Newer transformers versions nest this under "rope_parameters".)
             'rope_theta':              raw.get('rope_theta',
                                                (raw.get('rope_parameters') or {})
@@ -967,6 +1004,8 @@ def main():
     if arch == 'qwen':
         check_qwen_model_type(model_type)
         check_qwen_rope(raw_config)
+        if model_type == 'qwen3_moe':
+            check_qwen_experts(raw_config)
     config = normalise_config(raw_config, arch, args.mask_val)
     if (arch == 'gpt2') and (config['activation_function'] != 'gelu_new'):
         print(f"WARNING: activation_function is "

@@ -18,7 +18,7 @@ and compares the logits at every position, three ways:
   3. several tokens at a time, continuing from a non-empty KV cache.
 
 Usage:
-    # Small randomly-initialized GPT-2, Qwen2 and Qwen3 models (nothing to download)
+    # Small randomly-initialized GPT-2, Qwen2 and Qwen3 (also MoE) models (nothing to download)
     python3 check_hf_parity.py
 
     # A real checkpoint directory (config.json + model.safetensors)
@@ -86,6 +86,23 @@ def make_random_qwen3(out_dir, seed):
     model = transformers.Qwen3ForCausalLM(config).eval()
     randomize(model, 6.0)
     save_checkpoint(model, config, out_dir)
+    return model
+
+
+def make_random_qwen3_moe(out_dir, seed):
+    torch.manual_seed(seed)
+    config = transformers.Qwen3MoeConfig(
+        vocab_size=97, hidden_size=48, intermediate_size=80,
+        moe_intermediate_size=24, num_experts=8, num_experts_per_tok=3,
+        norm_topk_prob=True, decoder_sparse_step=1, mlp_only_layers=[],
+        num_hidden_layers=3, num_attention_heads=4, num_key_value_heads=2,
+        head_dim=16, max_position_embeddings=64, rms_norm_eps=1e-6,
+        attention_dropout=0.0, tie_word_embeddings=False)
+    model = transformers.Qwen3MoeForCausalLM(config).eval()
+    randomize(model, 6.0)
+    # (Newer transformers versions merge the experts in memory, but files keep
+    # the original tensor names, which save_pretrained() restores.)
+    model.save_pretrained(out_dir)
     return model
 
 
@@ -229,7 +246,9 @@ def main():
     else:
         for name, make in (('GPT-2 (random weights)', make_random_gpt2),
                            ('Qwen2 (random weights)', make_random_qwen),
-                           ('Qwen3 (random weights)', make_random_qwen3)):
+                           ('Qwen3 (random weights)', make_random_qwen3),
+                           ('Qwen3 MoE (random weights)',
+                            make_random_qwen3_moe)):
             with tempfile.TemporaryDirectory() as d:
                 hf_model = make(d, args.seed)
                 ids = rng.integers(0, hf_model.config.vocab_size,
