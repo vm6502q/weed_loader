@@ -24,6 +24,17 @@ python3 scripts/weed_qwen_chat.py --model qwen3-1.7b-q8.weed --tokenizer ./Qwen3
 
 Every matrix is randomized before it is rounded. `--quant_rotation unitary` (the default) applies random phases and a random unitary to each "qubit" of the weights, which are all generated from a single seed, and `--quant_rotation hadamard` applies random signs and a Hadamard transform. 8 bits is close to lossless, and 4 bits is not. `WeedModule.set_kv_rotation()` makes the same choice for the KV cache.
 
+`scripts/weed_to_weed.py` converts a `.weed` file that you already have, in either direction:
+
+```sh
+# Restore full precision, for fine-tuning
+python3 scripts/weed_to_weed.py --input model-q8.weed --output model.weed
+# Quantize
+python3 scripts/weed_to_weed.py --input model.weed --output model-q8.weed --weight_quant_bits 8
+```
+
+A restored model has the same outputs as the quantized one, since what was rounded away can't be recovered. From Python, `WeedModule.quantize()` and `WeedModule.dequantize()` do the same in memory.
+
 Set the environment variable `WEED_QUANTIZED_DEVICE=cpu` to keep quantized matrices off the GPU.
 
 ## Why try Weed?
@@ -44,6 +55,8 @@ Much like `Qrack`, `Weed` is designed to make the correct thing the default—an
 python3 scripts/hf_to_weed.py --model_dir path/to/hf_model --output model.weed
 python3 scripts/fine_tuning.py --model model.weed --tokenizer path/to/hf_model --data train.jsonl --epochs 3 --rate 1e-5 --output tuned.weed
 ```
+
+`--model` can be a quantized model. It is restored to float32 for training, so it needs as much memory as the original. Add `--weight_quant_bits 8` to quantize the tuned model again. This picks a new random seed, which matters: with the seed that the model had before, almost every small change from fine-tuning is rounded back to where it started.
 
 Each line of a `.jsonl` file is one example, like `{"text": "..."}` or `{"prompt": "...", "completion": "..."}`. Any other file is read as one long plain text. The optimizer is Adam, unless you pass `--optimizer sgd`.
 

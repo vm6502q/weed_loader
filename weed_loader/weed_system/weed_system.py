@@ -131,3 +131,11 @@ class WeedSystem:
 
         self.weed_lib.set_kv_rotation.restype = None
         self.weed_lib.set_kv_rotation.argtypes = [c_ulonglong, c_ulonglong, c_ulonglong]
+
+        self.weed_lib.convert_weights.restype = c_ulonglong
+        self.weed_lib.convert_weights.argtypes = [
+            c_ulonglong,
+            c_ulonglong,
+            c_ulonglong,
+            c_ulonglong
+        ]

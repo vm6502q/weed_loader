@@ -4,6 +4,7 @@
 # found in the LICENSE file or at https://opensource.org/licenses/MIT.
 
 import ctypes
+import secrets
 
 from .weed_system import Weed
 from .dtype import DType
@@ -66,6 +67,13 @@ class WeedModule:
     def _bool_byref(a):
         return (ctypes.c_bool * len(a))(*a)
 
+    @staticmethod
+    def _rotation_type(rotation):
+        rotations = {"none": 0, "unitary": 1, "hadamard": 2, "haar": 3}
+        if rotation not in rotations:
+            raise ValueError("WeedModule rotation must be 'unitary', 'hadamard', 'haar' or 'none'!")
+        return rotations[rotation]
+
     def reset_kv_cache(self):
         return Weed.weed_lib.reset_kv_cache(self.mid)
 
@@ -88,11 +96,57 @@ class WeedModule:
             ValueError: Unknown rotation.
             RuntimeError: Weed C++ library raised an exception.
         """
-        rotations = {"none": 0, "unitary": 1, "hadamard": 2, "haar": 3}
-        if rotation not in rotations:
-            raise ValueError("WeedModule rotation must be 'unitary', 'hadamard', 'haar' or 'none'!")
-        Weed.weed_lib.set_kv_rotation(self.mid, rotations[rotation], seed)
+        Weed.weed_lib.set_kv_rotation(self.mid, WeedModule._rotation_type(rotation), seed)
         self._throw_if_error()
+
+    def quantize(self, bits=8, rotation="unitary", seed=None):
+        """Compresses the weights of every linear layer, in place.
+
+        A quantized model is smaller, but only for inference. (Any weights that
+        are already in exactly this format are left as they are.)
+
+        Args:
+            bits (int): 8 (nearly lossless) or 4 (clearly lossy)
+            rotation (str): How to randomize weights before they are rounded
+                (see set_kv_rotation())
+            seed (int): Seed for the first matrix. Every other matrix adds 1.
+                The default is a new, random seed. After fine-tuning, never
+                reuse the seed that the model was quantized with before: the
+                same seed gives the same rounding, which returns most small
+                changes to exactly where they started.
+
+        Returns:
+            The count of matrices that changed
+
+        Raises:
+            ValueError: Unknown rotation or count of bits.
+            RuntimeError: Weed C++ library raised an exception.
+        """
+        if bits not in (4, 8):
+            raise ValueError("WeedModule can only quantize weights to 4 or 8 bits!")
+        if seed is None:
+            seed = secrets.randbits(63)
+        n = Weed.weed_lib.convert_weights(self.mid, bits, WeedModule._rotation_type(rotation), seed)
+        self._throw_if_error()
+
+        return n
+
+    def dequantize(self):
+        """Restores full-precision weights in every linear layer, in place.
+
+        This makes a quantized model trainable. Its outputs stay as they are:
+        what was rounded away in quantization can't be recovered.
+
+        Returns:
+            The count of matrices that changed (0 if none were quantized)
+
+        Raises:
+            RuntimeError: Weed C++ library raised an exception.
+        """
+        n = Weed.weed_lib.convert_weights(self.mid, 0, 0, 0)
+        self._throw_if_error()
+
+        return n
 
     def save(self, file_path):
         byte_string = file_path.encode('utf-8')
