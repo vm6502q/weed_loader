@@ -13,6 +13,19 @@ The project provides a set of essential CPU and GPU **kernels**, used by `Tensor
 
 GPT-2 and Qwen loading is experimental and mostly provided as proof-of-concept, also of the fine-tuning pipeline. Implementation was from published literature design, rather than direct analysis of any open source, to implement these model architectures. Their outputs, in **Weed**, are not yet coherent English, as a result.
 
+## Quantized models
+
+`scripts/hf_to_weed.py` can compress the weights of a model, for inference:
+
+```sh
+python3 scripts/hf_to_weed.py --model_dir ./Qwen3-1.7B --output qwen3-1.7b-q8.weed --weight_quant_bits 8 --kv_quant_bits 8
+python3 scripts/weed_qwen_chat.py --model qwen3-1.7b-q8.weed --tokenizer ./Qwen3-1.7B --chat --no_think --prompt "Why is the sky blue?"
+```
+
+Every matrix is randomized before it is rounded. `--quant_rotation unitary` (the default) applies random phases and a random unitary to each "qubit" of the weights, which are all generated from a single seed, and `--quant_rotation hadamard` applies random signs and a Hadamard transform. 8 bits is close to lossless, and 4 bits is not. `WeedModule.set_kv_rotation()` makes the same choice for the KV cache.
+
+Set the environment variable `WEED_QUANTIZED_DEVICE=cpu` to keep quantized matrices off the GPU.
+
 ## Why try Weed?
 
 With the growing popularity of AI/ML tools and workflows (including LLMs), legacy frameworks often carry "code debt" from over a decade of rapidly developing research history. This has led them to "bolt on" new features and advancements to design principles decided before the latest research. Popular frameworks also commonly started based in Python (maybe to capture early adoption), only later potentially "tacking on" a C++ library for special-case deployment needs. These conditions have produced libraries and frameworks with complicated dependency trees that occupy upward of a GB of disk footprint. This entire ecosystem might be due for a "refresh."

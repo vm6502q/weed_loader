@@ -16,9 +16,11 @@ Usage:
 """
 
 import argparse
-import math
 import random
 import sys
+import time
+
+import numpy as np
 
 # ---------------------------------------------------------------------------
 # Tokenizer — uses HuggingFace tokenizers (no PyTorch required)
@@ -42,47 +44,30 @@ except ImportError:
 
 
 # ---------------------------------------------------------------------------
-# Sampling helpers (identical to GPT-2 script)
+# Sampling helpers
 # ---------------------------------------------------------------------------
-def softmax(logits: list[float]) -> list[float]:
-    m = max(logits)
-    exps = [math.exp(x - m) for x in logits]
-    s = sum(exps)
-    return [e / s for e in exps]
-
-
-def top_p_sample(logits: list[float], top_p: float = 0.9,
+def top_p_sample(logits: np.ndarray, top_p: float = 0.9,
                  temperature: float = 1.0) -> int:
     """Nucleus (top-p) sampling."""
-    if temperature != 1.0:
-        logits = [l / temperature for l in logits]
-    probs = softmax(logits)
-    indexed = sorted(enumerate(probs), key=lambda x: -x[1])
-    cumulative = 0.0
-    nucleus = []
-    for idx, p in indexed:
-        nucleus.append((idx, p))
-        cumulative += p
-        if cumulative >= top_p:
-            break
-    total = sum(p for _, p in nucleus)
-    r = random.random() * total
-    cumulative = 0.0
-    for idx, p in nucleus:
-        cumulative += p
-        if r <= cumulative:
-            return idx
-    return nucleus[-1][0]
+    scaled = logits / temperature
+    probs = np.exp(scaled - scaled.max())
+    probs /= probs.sum()
+    order = np.argsort(-probs)
+    cumulative = np.cumsum(probs[order])
+    # The fewest tokens that add up to at least top_p
+    n = min(int(np.searchsorted(cumulative, top_p)) + 1, len(order))
+    r = random.random() * cumulative[n - 1]
+    return int(order[min(int(np.searchsorted(cumulative[:n], r)), n - 1)])
 
 
-def greedy(logits: list[float]) -> int:
-    return logits.index(max(logits))
+def greedy(logits: np.ndarray) -> int:
+    return int(np.argmax(logits))
 
 
 # ---------------------------------------------------------------------------
 # Generation
 # ---------------------------------------------------------------------------
-def last_position_logits(result) -> list[float]:
+def last_position_logits(result) -> np.ndarray:
     """
     Logits for the last sequence position of a model output.
 
@@ -90,19 +75,12 @@ def last_position_logits(result) -> list[float]:
     [1, seq_len, vocab_size], [seq_len, vocab_size] or [vocab_size].
     """
     shape = list(result.shape)
-    data = result.data
-
-    if len(shape) == 3:
-        # logit[0, t, v] = data[t + v * seq_len]
-        _, seq_len, vocab_size = shape
-    elif len(shape) == 2:
-        seq_len, vocab_size = shape
-    elif len(shape) == 1:
-        return list(data[:shape[0]])
-    else:
+    if len(shape) not in (1, 2, 3):
         raise RuntimeError(f"Unexpected output shape: {shape}")
+    seq_len = shape[-2] if len(shape) > 1 else 1
 
-    return [data[(seq_len - 1) + v * seq_len] for v in range(vocab_size)]
+    # logit[0, t, v] = data[t + v * seq_len]
+    return np.asarray(result.data)[seq_len - 1:seq_len * shape[-1]:seq_len]
 
 
 # Prompts are passed in pieces of this many tokens, since the output of a pass
@@ -116,12 +94,16 @@ def generate(model: WeedModule,
              temperature: float = 1.0,
              top_p: float = 0.9,
              greedy_decode: bool = False,
-             eos_token_ids: list[int] = None) -> list[int]:
+             eos_token_ids: list[int] = None,
+             on_token=None) -> list[int]:
     """
     Autoregressive generation loop for Qwen models.
 
     Qwen uses multiple EOS token IDs — both the base EOS and the
     end-of-turn token should stop generation.
+
+    on_token is an optional function to call with the list of new tokens, after
+    each one. Timings are printed at the end.
     """
     if eos_token_ids is None:
         eos_token_ids = [151645, 151643]  # <|im_end|> and <|endoftext|>
@@ -133,6 +115,8 @@ def generate(model: WeedModule,
     model.reset_kv_cache()
     model.set_max_kv_seq_len(len(input_ids) + max_new_tokens)
 
+    start = time.perf_counter()
+    times = []
     try:
         # First, the prompt. Its predictions are only needed after the last
         # token, so the others aren't copied to Python.
@@ -159,6 +143,9 @@ def generate(model: WeedModule,
                                           temperature=temperature)
 
             tokens.append(next_token)
+            times.append(time.perf_counter() - start)
+            if on_token:
+                on_token(tokens[len(input_ids):])
 
             if next_token in eos_token_ids:
                 break
@@ -166,6 +153,15 @@ def generate(model: WeedModule,
             next_input = [next_token]
     finally:
         model.reset_kv_cache()  # always reset, even on exception
+
+    if times:
+        line = (f"\n[{len(input_ids)} prompt tokens and the first new token: "
+                f"{times[0]:.2f} s")
+        if len(times) > 1:
+            each = (times[-1] - times[0]) / (len(times) - 1)
+            line += (f"; then {each:.3f} s for each token, or "
+                     f"{1 / each:.1f} tokens/s")
+        print(line + "]")
 
     return tokens[len(input_ids):]  # return only newly generated tokens
 
@@ -263,6 +259,17 @@ def main():
     print(f"Prompt ({len(input_ids)} tokens): {prompt!r}")
     print()
 
+    def stream(new_tokens: list[int], state={}):
+        """Print the text that the newest token adds."""
+        if len(new_tokens) == 1:
+            state['shown'] = 0
+        text = tokenizer.decode(new_tokens)
+        # (A character can take several tokens. It is a "\ufffd" until then.)
+        if not text.endswith('\ufffd'):
+            print(text[state['shown']:], end='', flush=True)
+            state['shown'] = len(text)
+
+    print("=" * 60)
     new_tokens = generate(
         model=model,
         input_ids=input_ids,
@@ -271,13 +278,8 @@ def main():
         top_p=args.top_p,
         greedy_decode=args.greedy,
         eos_token_ids=eos_token_ids,
+        on_token=stream,
     )
-
-    full_ids = input_ids + new_tokens
-    output_text = tokenizer.decode(full_ids)
-
-    print("=" * 60)
-    print(output_text)
     print("=" * 60)
     print(f"\n({len(new_tokens)} new tokens generated)")
 
@@ -293,7 +295,8 @@ def main():
                 continue
             p = format_prompt(user_input, args.chat)
             enc = tokenizer.encode(p)
-            new_tok = generate(
+            print("Qwen: ", end='')
+            generate(
                 model=model,
                 input_ids=enc.ids,
                 max_new_tokens=args.max_new_tokens,
@@ -301,10 +304,8 @@ def main():
                 top_p=args.top_p,
                 greedy_decode=args.greedy,
                 eos_token_ids=eos_token_ids,
+                on_token=stream,
             )
-            full = enc.ids + new_tok
-            # Decode only the new tokens for cleaner output
-            print("Qwen:", tokenizer.decode(new_tok))
             print()
 
 

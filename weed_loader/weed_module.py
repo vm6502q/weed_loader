@@ -72,6 +72,28 @@ class WeedModule:
     def set_max_kv_seq_len(self, m):
         return Weed.weed_lib.set_max_kv_seq_len(self.mid, m)
 
+    def set_kv_rotation(self, rotation="unitary", seed=1):
+        """Chooses how a quantized KV cache randomizes keys and values.
+
+        Call this before generation (or after reset_kv_cache()).
+
+        Args:
+            rotation (str): "unitary" (seeded, random phases and local
+                unitaries, the default), "hadamard" (random signs and a
+                Hadamard transform), "haar" (Haar-random local unitaries, less
+                reliable), or "none"
+            seed (int): Seed for the random parameters
+
+        Raises:
+            ValueError: Unknown rotation.
+            RuntimeError: Weed C++ library raised an exception.
+        """
+        rotations = {"none": 0, "unitary": 1, "hadamard": 2, "haar": 3}
+        if rotation not in rotations:
+            raise ValueError("WeedModule rotation must be 'unitary', 'hadamard', 'haar' or 'none'!")
+        Weed.weed_lib.set_kv_rotation(self.mid, rotations[rotation], seed)
+        self._throw_if_error()
+
     def save(self, file_path):
         byte_string = file_path.encode('utf-8')
         c_string_ptr = ctypes.c_char_p(byte_string)

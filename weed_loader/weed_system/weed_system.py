@@ -128,3 +128,6 @@ class WeedSystem:
 
         self.weed_lib.set_max_kv_seq_len.restype = None
         self.weed_lib.set_max_kv_seq_len.argtypes = [c_ulonglong, c_ulonglong]
+
+        self.weed_lib.set_kv_rotation.restype = None
+        self.weed_lib.set_kv_rotation.argtypes = [c_ulonglong, c_ulonglong, c_ulonglong]
