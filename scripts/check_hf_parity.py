@@ -18,7 +18,7 @@ and compares the logits at every position, three ways:
   3. several tokens at a time, continuing from a non-empty KV cache.
 
 Usage:
-    # Small randomly-initialized GPT-2, Qwen2 and Qwen3 (also MoE) models (nothing to download)
+    # Small randomly-initialized GPT-2, Qwen2, Qwen3 and Qwen3.5 (also MoE) models (nothing to download)
     python3 check_hf_parity.py
 
     # A real checkpoint directory (config.json + model.safetensors)
@@ -104,6 +104,42 @@ def make_random_qwen3_moe(out_dir, seed):
     # the original tensor names, which save_pretrained() restores.)
     model.save_pretrained(out_dir)
     return model
+
+
+def make_random_qwen3_5(out_dir, seed, experts=False):
+    torch.manual_seed(seed)
+    settings = dict(
+        vocab_size=97, hidden_size=48, intermediate_size=80,
+        num_hidden_layers=5, num_attention_heads=4, num_key_value_heads=2,
+        head_dim=16, linear_num_key_heads=2, linear_num_value_heads=6,
+        linear_key_head_dim=8, linear_value_head_dim=12,
+        max_position_embeddings=64, rms_norm_eps=1e-6, attention_dropout=0.0,
+        tie_word_embeddings=False,
+        rope_parameters={'rope_type': 'default', 'rope_theta': 10000.0,
+                         'partial_rotary_factor': 0.5,
+                         'mrope_section': [2, 1, 1]})
+    if experts:
+        config = transformers.Qwen3_5MoeTextConfig(
+            moe_intermediate_size=24, shared_expert_intermediate_size=20,
+            num_experts=8, num_experts_per_tok=3, **settings)
+        model = transformers.Qwen3_5MoeForCausalLM(config).eval()
+    else:
+        config = transformers.Qwen3_5TextConfig(**settings)
+        model = transformers.Qwen3_5ForCausalLM(config).eval()
+    with torch.no_grad():
+        for name, p in model.named_parameters():
+            if name.endswith('A_log'):
+                p.copy_(torch.rand_like(p) * 2 - 2)
+            elif p.dim() == 1:
+                p.add_(0.3 * torch.randn_like(p))
+            elif 'conv1d' not in name:
+                p.mul_(6.0)
+    model.save_pretrained(out_dir)
+    return model
+
+
+def make_random_qwen3_5_moe(out_dir, seed):
+    return make_random_qwen3_5(out_dir, seed, experts=True)
 
 
 def save_checkpoint(model, config, out_dir, strip_prefix=None, skip=()):
@@ -248,7 +284,10 @@ def main():
                            ('Qwen2 (random weights)', make_random_qwen),
                            ('Qwen3 (random weights)', make_random_qwen3),
                            ('Qwen3 MoE (random weights)',
-                            make_random_qwen3_moe)):
+                            make_random_qwen3_moe),
+                           ('Qwen3.5 (random weights)', make_random_qwen3_5),
+                           ('Qwen3.5 MoE (random weights)',
+                            make_random_qwen3_5_moe)):
             with tempfile.TemporaryDirectory() as d:
                 hf_model = make(d, args.seed)
                 ids = rng.integers(0, hf_model.config.vocab_size,

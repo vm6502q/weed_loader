@@ -94,20 +94,17 @@ def generate(model: WeedModule,
              temperature: float = 1.0,
              top_p: float = 0.9,
              greedy_decode: bool = False,
-             eos_token_ids: list[int] = None,
+             eos_token_ids: list[int] = (),
              on_token=None) -> list[int]:
     """
     Autoregressive generation loop for Qwen models.
 
     Qwen uses multiple EOS token IDs — both the base EOS and the
-    end-of-turn token should stop generation.
+    end-of-turn token should stop generation. (See get_eos_token_ids().)
 
     on_token is an optional function to call with the list of new tokens, after
     each one. Timings are printed at the end.
     """
-    if eos_token_ids is None:
-        eos_token_ids = [151645, 151643]  # <|im_end|> and <|endoftext|>
-
     tokens = list(input_ids)
 
     # Start from an empty KV cache, with room for the prompt and everything
@@ -178,31 +175,30 @@ def load_tokenizer(tokenizer_dir: str) -> Tokenizer:
     return Tokenizer.from_pretrained(tokenizer_dir)
 
 
-def get_eos_token_ids(tokenizer_dir: str) -> list[int]:
+def get_eos_token_ids(tokenizer: Tokenizer) -> list[int]:
+    """The end of a turn, and the end of a text (these ids vary by family)"""
+    ids = [tokenizer.token_to_id(t) for t in ('<|im_end|>', '<|endoftext|>')]
+    return [i for i in ids if i is not None]
+
+
+def opens_thinking(tokenizer_dir: str) -> bool:
     """
-    Read EOS token IDs from tokenizer_config.json if available.
-    Qwen models typically use 151645 (<|im_end|>) and 151643 (<|endoftext|>).
+    Whether the model's chat template starts the "thinking" section of an
+    answer, as it does since Qwen3.5. (Qwen3 starts it by itself.)
     """
     import os
     import json
-    config_path = os.path.join(tokenizer_dir, 'tokenizer_config.json')
-    if not os.path.exists(config_path):
-        return [151645, 151643]
-    with open(config_path) as f:
-        cfg = json.load(f)
-    eos_ids = []
-    # eos_token may be a string token or a dict
-    eos = cfg.get('eos_token')
-    if isinstance(eos, str):
-        # Will be resolved after tokenizer loads
-        pass
-    elif isinstance(eos, dict):
-        content = eos.get('content', '')
-        if content:
-            pass  # resolved below
-    # Always include the standard Qwen EOS tokens as fallback
-    eos_ids = [151645, 151643]
-    return eos_ids
+    path = os.path.join(tokenizer_dir, 'chat_template.jinja')
+    if os.path.exists(path):
+        with open(path, encoding='utf-8') as f:
+            template = f.read()
+    else:
+        path = os.path.join(tokenizer_dir, 'tokenizer_config.json')
+        if not os.path.exists(path):
+            return False
+        with open(path, encoding='utf-8') as f:
+            template = json.load(f).get('chat_template') or ''
+    return "{{- '<think>\\n' }}" in template
 
 
 # ---------------------------------------------------------------------------
@@ -227,7 +223,7 @@ def main():
     parser.add_argument('--chat', action='store_true',
                         help='Wrap prompt in Qwen chat template (<|im_start|> etc.)')
     parser.add_argument('--no_think', action='store_true',
-                        help='With --chat, for Qwen3: answer directly, without '
+                        help='With --chat, for Qwen3 and later: answer directly, without '
                              'a "thinking" section first')
     args = parser.parse_args()
 
@@ -236,7 +232,8 @@ def main():
 
     print(f"Loading tokenizer from: {args.tokenizer}")
     tokenizer = load_tokenizer(args.tokenizer)
-    eos_token_ids = get_eos_token_ids(args.tokenizer)
+    eos_token_ids = get_eos_token_ids(tokenizer)
+    thinking_start = "<think>\n" if opens_thinking(args.tokenizer) else ""
 
     print(f"Loading model from: {args.model}")
     model = WeedModule(args.model)
@@ -244,8 +241,9 @@ def main():
 
     def format_prompt(text: str, chat: bool) -> str:
         """Optionally wrap in Qwen chat template."""
-        # (An empty thinking section is how Qwen3's own template turns it off.)
-        start = "<think>\n\n</think>\n\n" if args.no_think else ""
+        # (An empty thinking section is how Qwen's own templates turn it off.)
+        start = ("<think>\n\n</think>\n\n" if args.no_think
+                 else thinking_start)
         if not chat:
             return text
         return (f"<|im_start|>system\nYou are a helpful assistant.<|im_end|>\n"

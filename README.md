@@ -35,16 +35,20 @@ python3 scripts/weed_to_weed.py --input model.weed --output model-q8.weed --weig
 
 A restored model has the same outputs as the quantized one, since what was rounded away can't be recovered. From Python, `WeedModule.quantize()` and `WeedModule.dequantize()` do the same in memory.
 
-Qwen3 needs this much memory with 8-bit weights. (The embedding table stays in RAM, and so does a copy of everything that is on the GPU.)
+Qwen models need this much memory with 8-bit weights. (The embedding table stays in RAM, and so does a copy of everything that is on the GPU.)
 
 | Model | GPU | RAM |
 |---|---|---|
 | Qwen3-1.7B | 1.7 GiB | 2.9 GiB |
 | Qwen3-8B | 7.5 GiB | 9.8 GiB |
+| Qwen3.5-9B | 7.8 GiB | 11.7 GiB |
 | Qwen3-14B | 13.8 GiB | 16.7 GiB |
 | Qwen3-30B-A3B | 1.2 GiB | 31.1 GiB |
+| Qwen3.6-35B-A3B | 1.9 GiB | 35.7 GiB |
 
-Qwen3-30B-A3B is a mixture of experts: each token uses only 8 of the 128 experts in a layer. The experts run on the CPU, and the rest runs on the GPU.
+The last two are mixtures of experts: each token uses only 8 of the 128 (or 256) experts in a layer. The experts run on the CPU, and the rest runs on the GPU.
+
+The text part of Qwen3.5, Qwen3.6 and Qwen3.8 models works too (`model_type` `qwen3_5` or `qwen3_5_moe`). Three of every four layers have linear attention there, whose memory stays the same size however long the text gets. It is for inference only. `--max_seq_len` sets the longest text, 40960 tokens by default. Images, and the extra layers that predict several tokens at once, are skipped. Without `--no_think`, these models can write a long "thinking" section before they answer, so raise `--max_new_tokens`.
 
 When the next matrix would leave less than a twelfth of the GPU memory free, it stays on the CPU, which is slower. `WEED_MAX_ALLOC_MB` sets a lower limit than the whole GPU memory (one value for each OpenCL device, separated by commas). Set the environment variable `WEED_QUANTIZED_DEVICE=cpu` to keep quantized matrices off the GPU.
 

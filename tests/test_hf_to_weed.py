@@ -81,6 +81,56 @@ def qwen3_moe_tensors(experts=3):
     return t
 
 
+def qwen3_5_tensors(prefix='model.language_model.'):
+    """Layer 0 has linear attention, and layer 1 has gated full attention."""
+    rng = np.random.default_rng(4)
+    shapes = {f'{prefix}embed_tokens.weight': (VOCAB, D_MODEL),
+              f'{prefix}norm.weight': (D_MODEL,),
+              'lm_head.weight': (VOCAB, D_MODEL),
+              'model.visual.patch_embed.proj.weight': (3, 3),
+              'mtp.norm.weight': (D_MODEL,)}
+    for i in range(LAYERS):
+        p = f'{prefix}layers.{i}'
+        shapes.update({f'{p}.input_layernorm.weight': (D_MODEL,),
+                       f'{p}.post_attention_layernorm.weight': (D_MODEL,),
+                       f'{p}.mlp.gate_proj.weight': (D_FF, D_MODEL),
+                       f'{p}.mlp.up_proj.weight': (D_FF, D_MODEL),
+                       f'{p}.mlp.down_proj.weight': (D_MODEL, D_FF)})
+    a = f'{prefix}layers.0.linear_attn'
+    shapes.update({f'{a}.in_proj_qkv.weight': (32, D_MODEL),  # 8 + 8 + 16
+                   f'{a}.in_proj_z.weight': (16, D_MODEL),
+                   f'{a}.in_proj_b.weight': (4, D_MODEL),
+                   f'{a}.in_proj_a.weight': (4, D_MODEL),
+                   f'{a}.out_proj.weight': (D_MODEL, 16),
+                   f'{a}.conv1d.weight': (32, 1, 4),
+                   f'{a}.dt_bias': (4,), f'{a}.A_log': (4,),
+                   f'{a}.norm.weight': (4,)})
+    a = f'{prefix}layers.1.self_attn'
+    shapes.update({f'{a}.q_proj.weight': (HEADS * HEAD_DIM * 2, D_MODEL),
+                   f'{a}.k_proj.weight': (KV_HEADS * HEAD_DIM, D_MODEL),
+                   f'{a}.v_proj.weight': (KV_HEADS * HEAD_DIM, D_MODEL),
+                   f'{a}.o_proj.weight': (D_MODEL, HEADS * HEAD_DIM),
+                   f'{a}.q_norm.weight': (HEAD_DIM,),
+                   f'{a}.k_norm.weight': (HEAD_DIM,)})
+    return {k: rng.standard_normal(v).astype(np.float32)
+            for k, v in shapes.items()}
+
+
+def qwen3_5_config(**extra):
+    """The settings of the text part are nested, next to those for vision."""
+    return {'vision_config': {}, 'text_config': {
+        'model_type': 'qwen3_5_text', 'vocab_size': VOCAB,
+        'hidden_size': D_MODEL, 'intermediate_size': D_FF,
+        'num_hidden_layers': LAYERS, 'num_attention_heads': HEADS,
+        'num_key_value_heads': KV_HEADS, 'head_dim': HEAD_DIM,
+        'linear_num_key_heads': 2, 'linear_num_value_heads': 4,
+        'linear_key_head_dim': 4, 'linear_value_head_dim': 4,
+        'linear_conv_kernel_dim': 4, 'rms_norm_eps': 1e-6,
+        'max_position_embeddings': 262144,
+        'rope_parameters': {'rope_type': 'default', 'rope_theta': 1e7,
+                            'partial_rotary_factor': 0.5}, **extra}}
+
+
 class QwenConversionTest(unittest.TestCase):
     def convert(self, model_type, tensors, *extra_args, **extra_config):
         """Returns (exit code, stderr, output file bytes or None)."""
@@ -169,6 +219,36 @@ class QwenConversionTest(unittest.TestCase):
             router = tensors[f'model.layers.{i}.mlp.gate.weight']
             self.assertIn(router.tobytes(), data)
 
+    def test_qwen3_5_is_converted(self):
+        tensors = qwen3_5_tensors()
+        code, err, data = self.convert('qwen3_5', tensors, **qwen3_5_config())
+        self.assertEqual(code, 0, err)
+        # These norms are stored as the difference from 1, except for the one
+        # in the linear attention.
+        p = 'model.language_model.layers.0.'
+        norm = tensors[p + 'input_layernorm.weight']
+        self.assertIn((norm + 1).tobytes(), data)
+        self.assertIn(tensors[p + 'linear_attn.norm.weight'].tobytes(), data)
+        self.assertNotIn(
+            tensors['model.visual.patch_embed.proj.weight'].tobytes(), data)
+
+    def test_qwen3_5_length_is_limited(self):
+        raw = qwen3_5_config()['text_config']
+        config = hf_to_weed.normalise_config(raw, 'qwen', -1e9)
+        self.assertEqual(config['max_position_embeddings'],
+                         hf_to_weed.MAX_SEQ_LEN)
+
+    def test_qwen3_5_unsupported_options_are_refused(self):
+        self.assert_refused(
+            self.convert('qwen3_5', qwen3_5_tensors(),
+                         **qwen3_5_config(output_gate_type='tanh')),
+            "output_gate_type 'tanh'")
+
+    def test_partial_rotary_permutation(self):
+        # Pairs (0, 2) and (1, 3) of HF become pairs (0, 4) and (1, 5).
+        self.assertEqual(hf_to_weed.rotary_permutation(8, 4).tolist(),
+                         [0, 1, 4, 5, 2, 3, 6, 7])
+
     def test_experts_in_some_layers_are_refused(self):
         self.assert_refused(
             self.convert('qwen3_moe', qwen3_moe_tensors(), num_experts=3,
@@ -183,7 +263,7 @@ class QwenConversionTest(unittest.TestCase):
 
     def test_other_qwen_families_are_refused(self):
         for model_type in ('qwen', 'qwen2_moe', 'qwen2_vl', 'qwen4_moe',
-                           'qwen3_5'):
+                           'qwen3_vl'):
             with self.subTest(model_type):
                 self.assert_refused(
                     self.convert(model_type, qwen2_tensors()),
@@ -199,7 +279,6 @@ class QwenConversionTest(unittest.TestCase):
     def test_qwen2_with_unexpected_norms_is_refused(self):
         self.assert_refused(self.convert('qwen2', qwen3_tensors()),
                             '4 query and key norms')
-
 
 
 class WeightQuantizationTest(unittest.TestCase):
