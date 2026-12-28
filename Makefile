@@ -52,7 +52,7 @@ endif
 	rm -rf weed_loader/weed_system/weed_lib
 	rm -rf weed_loader/weed_system/cl_precompile
 ifeq ($(WEED_PRESENT),)
-	git clone https://github.com/vm6502q/weed.git; cd weed; git checkout 40bd574acb6203960ad0a04045a0229f4d523123; cd ..
+	git clone https://github.com/vm6502q/weed.git; cd weed; git checkout 93a6b829a5f2cdce88c655e6f4b11018583937ed; cd ..
 endif
 	mkdir -p weed/build
 ifeq ($(UNAME_S),Linux)
