@@ -18,7 +18,7 @@ and compares the logits at every position, three ways:
   3. several tokens at a time, continuing from a non-empty KV cache.
 
 Usage:
-    # Small randomly-initialized GPT-2 and Qwen2 models (nothing to download)
+    # Small randomly-initialized GPT-2, Qwen2 and Qwen3 models (nothing to download)
     python3 check_hf_parity.py
 
     # A real checkpoint directory (config.json + model.safetensors)
@@ -73,6 +73,20 @@ def randomize(model, scale):
                 p.copy_(0.2 * torch.randn_like(p))
             else:
                 p.mul_(scale)
+
+
+def make_random_qwen3(out_dir, seed):
+    torch.manual_seed(seed)
+    # (Like real Qwen3 models, head_dim isn't hidden_size over heads.)
+    config = transformers.Qwen3Config(
+        vocab_size=97, hidden_size=48, intermediate_size=80,
+        num_hidden_layers=3, num_attention_heads=4, num_key_value_heads=2,
+        head_dim=16, max_position_embeddings=64, rms_norm_eps=1e-6,
+        attention_dropout=0.0, tie_word_embeddings=False)
+    model = transformers.Qwen3ForCausalLM(config).eval()
+    randomize(model, 6.0)
+    save_checkpoint(model, config, out_dir)
+    return model
 
 
 def save_checkpoint(model, config, out_dir, strip_prefix=None, skip=()):
@@ -145,9 +159,12 @@ def weed_chunked(model, ids, chunks):
     return np.concatenate(rows, 0)
 
 
-def check(name, hf_model, model_dir, ids, tol):
+def hf_logits(hf_model, ids):
     with torch.no_grad():
-        ref = hf_model(torch.tensor([ids])).logits[0].float().numpy()
+        return hf_model(torch.tensor([ids])).logits[0].float().numpy()
+
+
+def check(name, ref, model_dir, ids, tol):
     scale = float(np.abs(ref).mean())
 
     weed_file = os.path.join(model_dir, 'parity_check.weed')
@@ -189,7 +206,7 @@ def main():
         description='Check Weed inference against the HuggingFace reference.')
     parser.add_argument('--model_dir', default=None,
                         help='HuggingFace checkpoint directory (default: use '
-                             'small randomly-initialized GPT-2 and Qwen2)')
+                             'small randomly-initialized GPT-2, Qwen2 and Qwen3)')
     parser.add_argument('--num_tokens', type=int, default=12,
                         help='Length of the random token sequence')
     parser.add_argument('--seed', type=int, default=0)
@@ -206,15 +223,19 @@ def main():
             args.model_dir).eval()
         vocab = hf_model.config.vocab_size
         ids = rng.integers(0, vocab, size=args.num_tokens).tolist()
-        ok = check(args.model_dir, hf_model, args.model_dir, ids, args.tol)
+        ref = hf_logits(hf_model, ids)
+        del hf_model  # Don't hold two copies of a large model.
+        ok = check(args.model_dir, ref, args.model_dir, ids, args.tol)
     else:
         for name, make in (('GPT-2 (random weights)', make_random_gpt2),
-                           ('Qwen2 (random weights)', make_random_qwen)):
+                           ('Qwen2 (random weights)', make_random_qwen),
+                           ('Qwen3 (random weights)', make_random_qwen3)):
             with tempfile.TemporaryDirectory() as d:
                 hf_model = make(d, args.seed)
                 ids = rng.integers(0, hf_model.config.vocab_size,
                                    size=args.num_tokens).tolist()
-                ok = check(name, hf_model, d, ids, args.tol) and ok
+                ref = hf_logits(hf_model, ids)
+                ok = check(name, ref, d, ids, args.tol) and ok
 
     print("All checks passed." if ok else "Some checks FAILED.")
     sys.exit(0 if ok else 1)

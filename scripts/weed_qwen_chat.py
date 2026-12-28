@@ -12,6 +12,7 @@ found in the LICENSE file or at https://opensource.org/licenses/MIT.
 Usage:
     python3 weed_qwen_chat.py --model <path_to.weed> --tokenizer <hf_model_dir>
     python3 weed_qwen_chat.py --model qwen.weed --tokenizer ./Qwen2-0.5B --prompt "Hello"
+    python3 weed_qwen_chat.py --model qwen3.weed --tokenizer ./Qwen3-1.7B --chat --no_think --prompt "Why is the sky blue?"
 """
 
 import argparse
@@ -104,6 +105,11 @@ def last_position_logits(result) -> list[float]:
     return [data[(seq_len - 1) + v * seq_len] for v in range(vocab_size)]
 
 
+# Prompts are passed in pieces of this many tokens, since the output of a pass
+# has (vocabulary size) values for every one of its tokens.
+PROMPT_CHUNK = 64
+
+
 def generate(model: WeedModule,
              input_ids: list[int],
              max_new_tokens: int = 100,
@@ -128,10 +134,19 @@ def generate(model: WeedModule,
     model.set_max_kv_seq_len(len(input_ids) + max_new_tokens)
 
     try:
-        # First pass: the whole prompt. After that, the KV cache holds every
-        # earlier token, so each pass is given only the one new token. (Passing
-        # earlier tokens again would append them to the cache a second time.)
-        next_input = list(input_ids)
+        # First, the prompt. Its predictions are only needed after the last
+        # token, so the others aren't copied to Python.
+        for i in range(0, len(input_ids) - 1, PROMPT_CHUNK):
+            chunk = list(input_ids[i:min(i + PROMPT_CHUNK,
+                                         len(input_ids) - 1)])
+            model.forward(WeedTensor(data=chunk, shape=[len(chunk)],
+                                     stride=[1], dtype=DType.INT, offset=0),
+                          fetch=False)
+
+        # After that, the KV cache holds every earlier token, so each pass is
+        # given only the one new token. (Passing earlier tokens again would
+        # append them to the cache a second time.)
+        next_input = [input_ids[-1]]
         for _ in range(max_new_tokens):
             t = WeedTensor(data=next_input, shape=[len(next_input)],
                            stride=[1], dtype=DType.INT, offset=0)
@@ -215,6 +230,9 @@ def main():
                         help='Random seed for reproducibility')
     parser.add_argument('--chat', action='store_true',
                         help='Wrap prompt in Qwen chat template (<|im_start|> etc.)')
+    parser.add_argument('--no_think', action='store_true',
+                        help='With --chat, for Qwen3: answer directly, without '
+                             'a "thinking" section first')
     args = parser.parse_args()
 
     if args.seed is not None:
@@ -230,11 +248,13 @@ def main():
 
     def format_prompt(text: str, chat: bool) -> str:
         """Optionally wrap in Qwen chat template."""
+        # (An empty thinking section is how Qwen3's own template turns it off.)
+        start = "<think>\n\n</think>\n\n" if args.no_think else ""
         if not chat:
             return text
         return (f"<|im_start|>system\nYou are a helpful assistant.<|im_end|>\n"
                 f"<|im_start|>user\n{text}<|im_end|>\n"
-                f"<|im_start|>assistant\n")
+                f"<|im_start|>assistant\n{start}")
 
     interactive = args.prompt is None
     prompt = format_prompt('Hello' if interactive else args.prompt, args.chat)

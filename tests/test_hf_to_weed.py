@@ -63,7 +63,7 @@ def qwen3_tensors():
 
 
 class QwenConversionTest(unittest.TestCase):
-    def convert(self, model_type, tensors, *extra_args):
+    def convert(self, model_type, tensors, *extra_args, **extra_config):
         """Returns (exit code, stderr, output file bytes or None)."""
         with tempfile.TemporaryDirectory() as d:
             save_file(tensors, os.path.join(d, 'model.safetensors'))
@@ -76,6 +76,7 @@ class QwenConversionTest(unittest.TestCase):
                     'num_hidden_layers': LAYERS,
                     'num_attention_heads': HEADS,
                     'num_key_value_heads': KV_HEADS,
+                    **extra_config,
                 }, f)
             out = os.path.join(d, 'out.weed')
             r = subprocess.run(
@@ -108,26 +109,46 @@ class QwenConversionTest(unittest.TestCase):
         code, err, _ = self.convert('qwen2', tensors)
         self.assertEqual(code, 0, err)
 
-    def test_qwen3_is_refused(self):
-        self.assert_refused(self.convert('qwen3', qwen3_tensors()),
-                            "model_type 'qwen3' is not supported")
+    def test_qwen3_is_converted_with_its_norms(self):
+        tensors = qwen3_tensors()
+        rng = np.random.default_rng(1)
+        for k in tensors:
+            if k.endswith(('q_norm.weight', 'k_norm.weight')):
+                tensors[k] = rng.standard_normal(HEAD_DIM).astype(np.float32)
+        code, err, data = self.convert('qwen3', tensors)
+        self.assertEqual(code, 0, err)
+        for k, v in tensors.items():
+            if k.endswith(('q_norm.weight', 'k_norm.weight')):
+                self.assertIn(v.tobytes(), data, k)
 
-    def test_qwen3_is_refused_with_explicit_arch(self):
+    def test_qwen3_without_its_norms_is_refused(self):
+        self.assert_refused(self.convert('qwen3', qwen2_tensors()),
+                            '0 query and key norms')
+
+    def test_rope_scaling_is_refused(self):
         self.assert_refused(
-            self.convert('qwen3', qwen3_tensors(), '--arch', 'qwen'),
-            "model_type 'qwen3' is not supported")
+            self.convert('qwen2', qwen2_tensors(),
+                         rope_scaling={'rope_type': 'yarn', 'factor': 4.0}),
+            "RoPE scaling of type 'yarn'")
 
     def test_other_qwen_families_are_refused(self):
-        for model_type in ('qwen', 'qwen2_moe', 'qwen2_vl', 'qwen3_moe'):
+        for model_type in ('qwen', 'qwen2_moe', 'qwen2_vl', 'qwen3_moe',
+                           'qwen3_5'):
             with self.subTest(model_type):
                 self.assert_refused(
                     self.convert(model_type, qwen2_tensors()),
                     f"model_type '{model_type}' is not supported")
 
     def test_unknown_tensors_are_refused(self):
-        # Query and key norms, whatever the config says the model is
+        tensors = qwen2_tensors()
+        tensors['model.layers.0.self_attn.extra.weight'] = np.ones(
+            4, dtype=np.float32)
+        self.assert_refused(self.convert('qwen2', tensors),
+                            'model.layers.0.self_attn.extra.weight')
+
+    def test_qwen2_with_unexpected_norms_is_refused(self):
         self.assert_refused(self.convert('qwen2', qwen3_tensors()),
-                            'model.layers.0.self_attn.k_norm.weight')
+                            '4 query and key norms')
 
 
 if __name__ == '__main__':
