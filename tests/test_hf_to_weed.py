@@ -131,6 +131,55 @@ def qwen3_5_config(**extra):
                             'partial_rotary_factor': 0.5}, **extra}}
 
 
+def qwen4_tensors(streams=3, rank=5):
+    """Like Qwen3.5, with a lookup table for layer 0"""
+    rng = np.random.default_rng(5)
+    prefix = 'model.language_model.'
+    t = {k: v for k, v in qwen3_5_tensors(prefix).items()
+         if 'layernorm' not in k and k != f'{prefix}norm.weight'}
+    width = streams * D_MODEL
+    shapes = {}
+    for name in ('layers.0.attn_hyper_connection',
+                 'layers.0.mlp_hyper_connection',
+                 'layers.1.attn_hyper_connection',
+                 'layers.1.mlp_hyper_connection', 'hyper_connection_mixer'):
+        shapes.update({f'{name}.hc_norm.weight': (width,),
+                       f'{name}.input_mix_weight_down.weight': (rank, width),
+                       f'{name}.input_mix_weight_up.weight': (width, rank)})
+        if name.startswith('layers'):
+            shapes[f'{name}.block_inject_weight.weight'] = (streams, width)
+    shapes.update({'layers.1.self_attn.indexer.index_qk_proj.weight':
+                   (3 * 8, D_MODEL),
+                   'layers.1.self_attn.indexer.q_layernorm.weight': (8,),
+                   'layers.1.self_attn.indexer.k_layernorm.weight': (8,),
+                   'layers.0.ple.key_proj.weight': (width, 8),
+                   'layers.0.ple.value_proj.weight': (D_MODEL, 8),
+                   'layers.0.ple.norm_key.weight': (width,),
+                   'layers.0.ple.norm_query.weight': (width,),
+                   'layers.0.ple.norm_conv.weight': (width,),
+                   'layers.0.ple.conv1d.weight': (width, 1, 4)})
+    # (Twelve parts, so that alphabetic order would be wrong)
+    for i in range(12):
+        shapes['layers.0.ple.ple_embedding.ngram_embedding'
+               f'.shard_{i}.weight'] = (2, 2)
+    t.update({prefix + k: rng.standard_normal(v).astype(np.float32)
+              for k, v in shapes.items()})
+    for name, v in (('layer_multipliers', [2**62 + 1, 3, 5]),
+                    ('ngram_heads_vocab_sizes', [5, 5, 7, 7]),
+                    ('ngram_heads_offsets', [0, 5, 10, 17])):
+        t[f'{prefix}layers.0.ple.ple_embedding.{name}'] = np.array(v, np.int64)
+    return t
+
+
+def qwen4_config(**extra):
+    config = qwen3_5_config(
+        model_type='qwen4_moe_text', output_gate_type='sigmoid', hc_count=3,
+        heads_per_ngram=2, ngram_size=3, eos_token_id=[9, 8],
+        indexer_n_heads=2, indexer_head_dim=8, indexer_budget=4,
+        indexer_compress_ratio=2, **extra)
+    return config
+
+
 class QwenConversionTest(unittest.TestCase):
     def convert(self, model_type, tensors, *extra_args, **extra_config):
         """Returns (exit code, stderr, output file bytes or None)."""
@@ -244,6 +293,99 @@ class QwenConversionTest(unittest.TestCase):
                          **qwen3_5_config(output_gate_type='tanh')),
             "output_gate_type 'tanh'")
 
+    def test_qwen4_is_converted(self):
+        tensors = qwen4_tensors()
+        code, err, data = self.convert('qwen4_moe', tensors, **qwen4_config())
+        self.assertEqual(code, 0, err)
+        p = 'model.language_model.layers.0.'
+        norm = tensors[p + 'attn_hyper_connection.hc_norm.weight']
+        self.assertIn((norm + 1).tobytes(), data)
+        ple = p + 'ple.ple_embedding.'
+        # Integers stay exact, and the parts of the table are in order.
+        multipliers = tensors[ple + 'layer_multipliers']
+        self.assertNotEqual(int(float(multipliers[0])), int(multipliers[0]))
+        self.assertIn(multipliers.tobytes(), data)
+        table = np.concatenate([
+            tensors[f'{ple}ngram_embedding.shard_{i}.weight']
+            for i in range(12)])
+        header = np.array([24, 2, 32], np.int64).tobytes()
+        self.assertIn(header + table.tobytes(), data)
+        # With 8 bits, the table has a scale for each row.
+        code, err, data = self.convert('qwen4_moe', tensors,
+                                       '--weight_quant_bits', '8',
+                                       **qwen4_config())
+        self.assertEqual(code, 0, err)
+        at = data.index(np.array([24, 2, 8], np.int64).tobytes()) + 24
+        rows = np.frombuffer(data[at:at + 24 * 6], np.uint8).reshape(24, 6)
+        scales = rows[:, :4].copy().view('<f4')
+        restored = scales * rows[:, 4:].copy().view(np.int8)
+        np.testing.assert_allclose(restored, table,
+                                   atol=np.abs(table).max() / 250)
+
+    def test_qwen4_unsupported_options_are_refused(self):
+        self.assert_refused(
+            self.convert('qwen4_moe', qwen4_tensors(),
+                         **qwen4_config(indexer_kv_heads=2)),
+            "indexer_kv_heads '2'")
+
+    def test_qwen4_parts_in_older_models_are_refused(self):
+        self.assert_refused(
+            self.convert('qwen3_5', qwen4_tensors(), **qwen3_5_config()),
+            "can't represent")
+
+    def test_bfloat16_table_stays_exact(self):
+        table = np.array([[1.5, -2.0], [0.0, 3.140625]], np.float32)
+
+        class Tensors(dict):
+            def is_bfloat16(self, key):
+                return True
+
+        with tempfile.TemporaryFile() as f:
+            hf_to_weed.write_row_table(f, Tensors(a=table), ['a'])
+            f.seek(0)
+            data = f.read()
+        self.assertEqual(data[:24], np.array([2, 2, 16], np.int64).tobytes())
+        upper = np.frombuffer(data[24:], '<u2').astype(np.uint32) << 16
+        np.testing.assert_array_equal(upper.view(np.float32).reshape(2, 2),
+                                      table)
+
+    def test_qwen3_vl_text_is_converted(self):
+        tensors = {k.replace('model.', 'model.language_model.', 1): v
+                   for k, v in qwen3_tensors().items()}
+        tensors['model.visual.patch_embed.proj.weight'] = np.ones(
+            (3, 3), np.float32)
+        config = {'model_type': 'qwen3_vl_text', 'hidden_size': D_MODEL,
+                  'num_hidden_layers': LAYERS, 'num_attention_heads': HEADS,
+                  'num_key_value_heads': KV_HEADS, 'head_dim': HEAD_DIM,
+                  'max_position_embeddings': 262144}
+        code, err, data = self.convert('qwen3_vl', tensors,
+                                       text_config=config)
+        self.assertEqual(code, 0, err)
+        # It is the same as Qwen3, except for the maximum length.
+        code, err, text = self.convert(
+            'qwen3', qwen3_tensors(), head_dim=HEAD_DIM,
+            max_position_embeddings=hf_to_weed.MAX_SEQ_LEN)
+        self.assertEqual(code, 0, err)
+        self.assertEqual(data, text)
+
+    def test_transposed_experts_are_converted(self):
+        # The original checkpoints of Qwen3-VL store these the other way.
+        results = []
+        for order in ((0, 1, 2), (0, 2, 1)):
+            rng = np.random.default_rng(6)
+            gate_up = rng.standard_normal((3, 12, D_MODEL)).astype(np.float32)
+            down = rng.standard_normal((3, D_MODEL, 6)).astype(np.float32)
+            tensors = {'m.gate.weight': np.ones((3, D_MODEL), np.float32),
+                       'm.experts.gate_up_proj': gate_up.transpose(order),
+                       'm.experts.down_proj': down.transpose(order)}
+            with tempfile.TemporaryFile() as f:
+                hf_to_weed.write_mixture_of_experts(f, tensors, 'm', {
+                    'd_model': D_MODEL, 'experts_per_token': 2,
+                    'is_moe_normalized': True, 'num_experts': 3})
+                f.seek(0)
+                results.append(f.read())
+        self.assertEqual(results[0], results[1])
+
     def test_partial_rotary_permutation(self):
         # Pairs (0, 2) and (1, 3) of HF become pairs (0, 4) and (1, 5).
         self.assertEqual(hf_to_weed.rotary_permutation(8, 4).tolist(),
@@ -262,8 +404,7 @@ class QwenConversionTest(unittest.TestCase):
             "RoPE scaling of type 'yarn'")
 
     def test_other_qwen_families_are_refused(self):
-        for model_type in ('qwen', 'qwen2_moe', 'qwen2_vl', 'qwen4_moe',
-                           'qwen3_vl'):
+        for model_type in ('qwen', 'qwen2_moe', 'qwen2_vl', 'qwen3_next'):
             with self.subTest(model_type):
                 self.assert_refused(
                     self.convert(model_type, qwen2_tensors()),
@@ -313,6 +454,20 @@ class WeightQuantizationTest(unittest.TestCase):
                 error = np.linalg.norm(v - w) / np.linalg.norm(w)
                 self.assertLess(error, limit, (name, bits))
                 self.assertTrue((v[3] == 0).all())
+
+
+class ChatFormatTest(unittest.TestCase):
+    def test_formats(self):
+        try:
+            import weed_qwen_chat as chat
+        except (ImportError, OSError, SystemExit) as e:
+            self.skipTest(f'needs Weed and tokenizers: {e}')
+        self.assertEqual(chat.chat_format('', False), ('', ''))
+        self.assertEqual(chat.chat_format("{{- '<think>\\n' }}", False),
+                         ('', '<think>\n'))
+        start, answer = chat.chat_format('Reasoning effort is set to ', True)
+        self.assertIn('effort is set to off.', start)
+        self.assertEqual(answer, '<think></think>')
 
 
 if __name__ == '__main__':

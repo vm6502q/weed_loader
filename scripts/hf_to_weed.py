@@ -85,6 +85,11 @@ class ModuleType:
     MULTIHEAD_ATTENTION_GATED_T   = 38
     PARTIAL_ROPE_T                = 39
     MIXTURE_OF_EXPERTS_SHARED_T   = 40
+    MULTIHEAD_ATTENTION_INDEXED_T = 41
+    HYPER_CONNECTION_T            = 42
+    HYPER_DECODER_LAYER_T         = 43
+    NGRAM_LAYER_T                 = 44
+    GATED_DELTA_NET_SIGMOID_T     = 45
 
 # StorageType enum — matches storage_type.hpp exactly.
 class StorageType:
@@ -364,7 +369,7 @@ def write_reshape(f, shape, label=''):
 # 0 stores keys and values exactly; anything else is lossy.
 KV_QUANT_BITS = 0
 
-# Longest sequence for Qwen3.5 models, set from the CLI
+# Longest sequence for Qwen3.5 (and later) and Qwen3-VL models, set from the CLI
 MAX_SEQ_LEN = 40960
 
 def head_permutations(num_heads, num_kv_heads, head_dim):
@@ -415,7 +420,8 @@ def rotary_permutation(head_dim, rotary_dim):
 def write_multihead_attention(f, W_q, b_q, W_k, b_k, W_v, b_v, W_o, b_o,
                                d_model, num_heads, num_kv_heads, head_dim=None,
                                rope_params=None, mask_val=-1e9, label='attn',
-                               q_norm=None, k_norm=None, W_gate=None):
+                               q_norm=None, k_norm=None, W_gate=None,
+                               write_indexer=None):
     """
     W_* are in HF Linear convention: (out_features, in_features).
 
@@ -423,6 +429,8 @@ def write_multihead_attention(f, W_q, b_q, W_k, b_k, W_v, b_v, W_o, b_o,
     Every head shares them, so they need no re-ordering by head.
 
     W_gate is the optional projection of Qwen3.5 that gates the output.
+
+    write_indexer(f) writes the optional token indexer of Qwen4.
     """
     if head_dim is None:
         head_dim = d_model // num_heads
@@ -453,7 +461,9 @@ def write_multihead_attention(f, W_q, b_q, W_k, b_k, W_v, b_v, W_o, b_o,
         b_v = b_v[kv_perm]
 
     has_qk_norm = q_norm is not None
-    write_module_type(f, ModuleType.MULTIHEAD_ATTENTION_GATED_T
+    write_module_type(f, ModuleType.MULTIHEAD_ATTENTION_INDEXED_T
+                      if write_indexer is not None else
+                      ModuleType.MULTIHEAD_ATTENTION_GATED_T
                       if W_gate is not None else
                       ModuleType.MULTIHEAD_ATTENTION_QK_NORM_T if has_qk_norm
                       else ModuleType.MULTIHEAD_ATTENTION_T)
@@ -478,6 +488,8 @@ def write_multihead_attention(f, W_q, b_q, W_k, b_k, W_v, b_v, W_o, b_o,
     if has_qk_norm:
         write_rmsnorm(f, q_norm, label=f'{label}.q_norm')
         write_rmsnorm(f, k_norm, label=f'{label}.k_norm')
+    if write_indexer is not None:
+        write_indexer(f)
 
 def write_transformer_encoder_layer(f, tensors, layer_idx, config, mask_val):
     d_model   = config['d_model']
@@ -576,16 +588,29 @@ def write_qwen_transformer_layer(f, tensors, layer_idx, config, mask_val):
     num_kv_heads = config['num_kv_heads']
     pfx          = f'model.layers.{layer_idx}'
 
-    # Qwen3.5 stores these norms as the difference from 1.
+    # Qwen3.5 and later store these norms as the difference from 1.
     shift = 1.0 if config.get('is_hybrid') else 0.0
+    if config.get('hc_count'):
+        write_hyper_decoder_layer(f, tensors, pfx, config, shift)
+        return
     write_module_type(f, ModuleType.QWEN_DECODER_LAYER_T)
     write_tcapint(f, d_model)
     write_tcapint(f, num_heads)
     write_tcapint(f, num_kv_heads)
+    write_qwen_mixer(f, tensors, pfx, config, shift)
+    write_qwen_mlp(f, tensors, pfx, config)
+    for name in ('input_layernorm', 'post_attention_layernorm'):
+        write_rmsnorm(f, tensors[f'{pfx}.{name}.weight'] + shift,
+                      config.get('layer_norm_eps', 1e-6),
+                      label=f'{pfx}.{name}')
+
+def write_qwen_mixer(f, tensors, pfx, config, shift):
     if f'{pfx}.linear_attn.in_proj_qkv.weight' in tensors:
         write_gated_delta_net(f, tensors, f'{pfx}.linear_attn', config)
     else:
         write_qwen_attention(f, tensors, f'{pfx}.self_attn', config, shift)
+
+def write_qwen_mlp(f, tensors, pfx, config):
     if config.get('num_experts'):
         write_mixture_of_experts(f, tensors, f'{pfx}.mlp', config)
     else:
@@ -593,10 +618,134 @@ def write_qwen_transformer_layer(f, tensors, layer_idx, config, mask_val):
                      tensors[f'{pfx}.mlp.up_proj.weight'],
                      tensors[f'{pfx}.mlp.down_proj.weight'],
                      label=f'{pfx}.mlp')
-    for name in ('input_layernorm', 'post_attention_layernorm'):
-        write_rmsnorm(f, tensors[f'{pfx}.{name}.weight'] + shift,
-                      config.get('layer_norm_eps', 1e-6),
-                      label=f'{pfx}.{name}')
+
+def write_hyper_decoder_layer(f, tensors, pfx, config, shift):
+    """
+    Qwen4 decoder layer: like the one of Qwen3.5, but with several residual
+    streams, and features of word groups from a large table in some layers
+    """
+    write_module_type(f, ModuleType.HYPER_DECODER_LAYER_T)
+    has_ngram = f'{pfx}.ple.key_proj.weight' in tensors
+    write_bool(f, has_ngram)
+    if has_ngram:
+        write_ngram_layer(f, tensors, f'{pfx}.ple', config, shift)
+    write_hyper_connection(f, tensors, f'{pfx}.attn_hyper_connection', config,
+                           shift)
+    write_qwen_mixer(f, tensors, pfx, config, shift)
+    write_hyper_connection(f, tensors, f'{pfx}.mlp_hyper_connection', config,
+                           shift)
+    write_qwen_mlp(f, tensors, pfx, config)
+
+def write_hyper_connection(f, tensors, pfx, config, shift):
+    if DEBUG:
+        print(f" HYPER_CONNECTION @{f.tell():>10d}  {pfx}")
+    write_module_type(f, ModuleType.HYPER_CONNECTION_T)
+    write_tcapint(f, config['d_model'])
+    write_tcapint(f, config['hc_count'])
+    write_real(f, config['layer_norm_eps'])
+    write_parameter(f, tensors[f'{pfx}.hc_norm.weight'] + shift,
+                    label=f'{pfx}.hc_norm')
+    for name in ('input_mix_weight_down', 'input_mix_weight_up'):
+        write_linear(f, tensors[f'{pfx}.{name}.weight'], None,
+                     label=f'{pfx}.{name}')
+    inject = tensors.get(f'{pfx}.block_inject_weight.weight')
+    write_bool(f, inject is not None)
+    if inject is not None:
+        write_linear(f, inject, None, label=f'{pfx}.block_inject_weight',
+                     quantize=False)
+
+def write_ngram_layer(f, tensors, pfx, config, shift):
+    if DEBUG:
+        print(f" NGRAM_LAYER @{f.tell():>10d}  {pfx}")
+    e = f'{pfx}.ple_embedding'
+    conv = tensors[f'{pfx}.conv1d.weight']
+    write_module_type(f, ModuleType.NGRAM_LAYER_T)
+    write_tcapint(f, config['d_model'])
+    write_tcapint(f, config['hc_count'])
+    write_tcapint(f, config['ngram_size'])
+    write_tcapint(f, config['heads_per_ngram'])
+    write_symint(f, config['eos_token_id'])
+    write_tcapint(f, conv.shape[2])
+    write_real(f, config['layer_norm_eps'])
+    for name in ('layer_multipliers', 'ngram_heads_vocab_sizes',
+                 'ngram_heads_offsets'):
+        values = tensors[f'{e}.{name}']
+        if not np.issubdtype(values.dtype, np.integer):
+            raise ValueError(f"{e}.{name} must have integers")
+        for v in values:
+            write_symint(f, v)
+    for name in ('key_proj', 'value_proj'):
+        write_linear(f, tensors[f'{pfx}.{name}.weight'], None,
+                     label=f'{pfx}.{name}')
+    for name in ('norm_key', 'norm_query', 'norm_conv'):
+        write_parameter(f, tensors[f'{pfx}.{name}.weight'] + shift,
+                        label=f'{pfx}.{name}')
+    # (features, 1, kernel size) -> (kernel size, features)
+    write_parameter(f, conv[:, 0, :].T, label=f'{pfx}.conv1d')
+    # (This can be cut into parts, to be put together in numeric order.)
+    parts = sorted((k for k in tensors
+                    if k.startswith(f'{e}.ngram_embedding.')),
+                   key=lambda k: [int(n) for n in re.findall(r'\d+', k)])
+    write_row_table(f, tensors, parts)
+
+def quantize_rows(rows):
+    """8 bits for each element, and one scale for each row"""
+    scales = np.abs(rows).max(axis=1, keepdims=True) / 127
+    codes = np.rint(rows / np.where(scales > 0, scales, 1)).astype(np.int8)
+    out = np.empty((len(rows), 4 + rows.shape[1]), np.uint8)
+    out[:, :4] = scales.astype('<f4').view(np.uint8)
+    out[:, 4:] = codes.view(np.uint8)
+    return out
+
+def write_row_table(f, tensors, parts):
+    """
+    Weed's RowTable, which stays in the model file: parts are the names of
+    (rows, features) tensors.
+    """
+    is_bfloat16 = getattr(tensors, 'is_bfloat16', lambda k: False)
+    bits = (8 if WEIGHT_QUANT_BITS else
+            16 if all(is_bfloat16(k) for k in parts) else 32)
+    count_at = f.tell()
+    write_tcapint(f, 0)  # rows: not known yet
+    dim, rows = None, 0
+    for i, k in enumerate(parts):
+        if len(parts) > 1:
+            print(f"  Lookup table: part {i + 1} of {len(parts)}", end='\r',
+                  flush=True)
+        part = tensors[k]
+        if dim is None:
+            dim = part.shape[1]
+            write_tcapint(f, dim)
+            write_symint(f, bits)
+        elif part.shape[1] != dim:
+            raise ValueError(f"{k} doesn't match the other parts")
+        rows += len(part)
+        for j in range(0, len(part), 1 << 16):
+            v = part[j:j + (1 << 16)]
+            if bits == 8:
+                v = quantize_rows(v)
+            elif bits == 16:
+                # (Exact, since these were bfloat16: the upper half of a float)
+                v = np.ascontiguousarray(v).view('<u2')[:, 1::2]
+            f.write(np.ascontiguousarray(v).data)
+    if len(parts) > 1:
+        print()
+    end = f.tell()
+    f.seek(count_at)
+    write_tcapint(f, rows)
+    f.seek(end)
+
+def write_token_indexer(f, tensors, pfx, config, shift):
+    write_tcapint(f, config['indexer_n_heads'])
+    write_tcapint(f, config['indexer_head_dim'])
+    write_tcapint(f, config['indexer_budget'])
+    write_tcapint(f, config['indexer_compress_ratio'])
+    write_real(f, config['layer_norm_eps'])
+    write_linear(f, tensors[f'{pfx}.index_qk_proj.weight'], None,
+                 label=f'{pfx}.index_qk_proj')
+    for name in ('q_layernorm', 'k_layernorm'):
+        write_parameter(f, tensors[f'{pfx}.{name}.weight'] + shift,
+                        label=f'{pfx}.{name}')
 
 def write_qwen_attention(f, tensors, pfx, config, shift):
     """Attention with keys and values for every token"""
@@ -614,6 +763,10 @@ def write_qwen_attention(f, tensors, pfx, config, shift):
     norms = [tensors.get(f'{pfx}.{n}_norm.weight') for n in 'qk']
     if norms[0] is not None:
         norms = [n + shift for n in norms]
+    write_indexer = None
+    if f'{pfx}.indexer.index_qk_proj.weight' in tensors:
+        def write_indexer(f):
+            write_token_indexer(f, tensors, f'{pfx}.indexer', config, shift)
     write_multihead_attention(
         f, W_q, b_q,
         tensors[f'{pfx}.k_proj.weight'], tensors.get(f'{pfx}.k_proj.bias'),
@@ -629,13 +782,16 @@ def write_qwen_attention(f, tensors, pfx, config, shift):
             'rotary_dim': config.get('rotary_dim', head_dim),
         },
         mask_val=config.get('mask_val', -1e9),
-        q_norm=norms[0], k_norm=norms[1], W_gate=W_gate)
+        q_norm=norms[0], k_norm=norms[1], W_gate=W_gate,
+        write_indexer=write_indexer)
 
 def write_gated_delta_net(f, tensors, pfx, config):
-    """The linear attention of Qwen3.5"""
+    """The linear attention of Qwen3.5 and later"""
     if DEBUG:
         print(f" GATED_DELTA_NET @{f.tell():>10d}  {pfx}")
-    write_module_type(f, ModuleType.GATED_DELTA_NET_T)
+    write_module_type(f, ModuleType.GATED_DELTA_NET_SIGMOID_T
+                      if config.get('output_gate_type') == 'sigmoid'
+                      else ModuleType.GATED_DELTA_NET_T)
     write_tcapint(f, config['d_model'])
     write_tcapint(f, config['linear_num_key_heads'])
     write_tcapint(f, config['linear_num_value_heads'])
@@ -715,6 +871,10 @@ def write_mixture_of_experts(f, tensors, pfx, config):
     if merged:
         gate_up = tensors[f'{pfx}.experts.gate_up_proj']
         down = tensors[f'{pfx}.experts.down_proj']
+        # (The original Qwen3-VL checkpoints have these transposed.)
+        if gate_up.shape[1:] != (2 * down.shape[2], down.shape[1]):
+            gate_up = gate_up.transpose(0, 2, 1)
+            down = down.transpose(0, 2, 1)
     for i in range(config['num_experts']):
         e = f'{pfx}.experts.{i}'
         if merged:
@@ -733,9 +893,14 @@ def write_mixture_of_experts(f, tensors, pfx, config):
                      tensors[f'{e}.down_proj.weight'], label=e)
 
 # (The names with "_text" are for checkpoints without the vision part.)
+QWEN4_TYPES = ('qwen4', 'qwen4_text', 'qwen4_moe', 'qwen4_moe_text',
+               'qwen4_exp', 'qwen4_exp_text')
 QWEN_HYBRID_TYPES = ('qwen3_5', 'qwen3_5_text', 'qwen3_5_moe',
-                     'qwen3_5_moe_text')
-QWEN_MODEL_TYPES = ('qwen2', 'qwen3', 'qwen3_moe') + QWEN_HYBRID_TYPES
+                     'qwen3_5_moe_text') + QWEN4_TYPES
+QWEN_VL_TYPES = ('qwen3_vl', 'qwen3_vl_text', 'qwen3_vl_moe',
+                 'qwen3_vl_moe_text')
+QWEN_MODEL_TYPES = (('qwen2', 'qwen3', 'qwen3_moe') + QWEN_HYBRID_TYPES
+                    + QWEN_VL_TYPES)
 
 # Every tensor that write_qwen_model() writes to the Weed file
 QWEN_TENSOR_PATTERN = re.compile(
@@ -754,18 +919,29 @@ QWEN_TENSOR_PATTERN = re.compile(
     r'|model\.norm\.weight'
     r'|lm_head\.weight')
 
+# The same, for only the parts that Qwen4 adds
+QWEN4_TENSOR_PATTERN = re.compile(
+    r'model\.(layers\.\d+\.(attn|mlp)_hyper_connection|hyper_connection_mixer)'
+    r'\.(hc_norm|input_mix_weight_(down|up)|block_inject_weight)\.weight'
+    r'|model\.layers\.\d+\.('
+    r'self_attn\.indexer\.(index_qk_proj|[qk]_layernorm)\.weight'
+    r'|ple\.(key_proj|value_proj|norm_key|norm_query|norm_conv|conv1d)\.weight'
+    r'|ple\.ple_embedding\.(layer_multipliers|ngram_heads_(vocab_sizes|offsets)'
+    r'|ngram_embedding\.(shard_\d+\.)?weight))')
+
 def check_qwen_model_type(model_type):
     """
-    Weed's Qwen decoder layer covers the Qwen2 (and Qwen2.5), Qwen3, and
-    Qwen3.5 (also 3.6 and 3.8) designs, the latter two also with a mixture of
+    Weed covers the Qwen2 (and Qwen2.5), Qwen3 (also Qwen3-VL), Qwen3.5 (also
+    3.6 and 3.8), and Qwen4 designs, all but the first also with a mixture of
     experts. Other Qwen families add parts that it lacks.
     """
     if ('qwen' in model_type) and (model_type not in QWEN_MODEL_TYPES):
         sys.exit(f"ERROR: model_type '{model_type}' is not supported. Weed "
                  "can only represent the text part of Qwen2, Qwen2.5, Qwen3, "
-                 "Qwen3.5, Qwen3.6 and Qwen3.8 models (model_type 'qwen2', "
-                 "'qwen3', 'qwen3_moe', 'qwen3_5' or 'qwen3_5_moe'). Nothing "
-                 "was written.")
+                 "Qwen3-VL, Qwen3.5, Qwen3.6, Qwen3.8 and Qwen4 models "
+                 "(model_type 'qwen2', 'qwen3', 'qwen3_moe', 'qwen3_vl', "
+                 "'qwen3_vl_moe', 'qwen3_5', 'qwen3_5_moe', 'qwen4', "
+                 "'qwen4_moe' or 'qwen4_exp'). Nothing was written.")
 
 def check_qwen_experts(raw_config):
     """
@@ -778,11 +954,15 @@ def check_qwen_experts(raw_config):
                  "not supported. Nothing was written.")
 
 def check_qwen_hybrid(raw_config):
-    """Refuse options of the Qwen3.5 design that Weed doesn't have."""
+    """
+    Refuse options of the Qwen3.5 and Qwen4 designs that Weed doesn't have.
+    """
     for key, allowed in (('hidden_act', ('silu',)),
-                         ('output_gate_type', ('silu', 'swish')),
+                         ('output_gate_type', ('silu', 'swish', 'sigmoid',
+                                               None)),
                          ('attention_bias', (False,)),
-                         ('attn_output_gate', (True,))):
+                         ('attn_output_gate', (True,)),
+                         ('indexer_kv_heads', (1,))):
         if raw_config.get(key, allowed[0]) not in allowed:
             sys.exit(f"ERROR: {key} '{raw_config[key]}' is not supported. "
                      "Nothing was written.")
@@ -808,6 +988,9 @@ class TextTensors(Mapping):
 
     def __getitem__(self, key):
         return self.tensors[self.names[key]]
+
+    def is_bfloat16(self, key):
+        return self.tensors.is_bfloat16(self.names[key])
 
     def __iter__(self):
         return iter(self.names)
@@ -836,6 +1019,8 @@ def check_qwen_tensors(tensors, model_type, n_layer):
     """
     extra = sorted(k for k in tensors
                    if not QWEN_TENSOR_PATTERN.fullmatch(k)
+                   and not (model_type in QWEN4_TYPES
+                            and QWEN4_TENSOR_PATTERN.fullmatch(k))
                    # Rotary tables, which Weed recomputes on load
                    and not k.endswith('.rotary_emb.inv_freq'))
     if extra:
@@ -847,7 +1032,7 @@ def check_qwen_tensors(tensors, model_type, n_layer):
                                                   '.k_norm.weight')))
     # (Linear attention has none.)
     linear = sum(1 for k in tensors if k.endswith('.linear_attn.A_log'))
-    expected = 2 * (n_layer - linear) if model_type.startswith('qwen3') else 0
+    expected = 0 if model_type == 'qwen2' else 2 * (n_layer - linear)
     if norms != expected:
         sys.exit(f"ERROR: this checkpoint has {norms} query and key norms, "
                  f"but a '{model_type}' model of {n_layer} layers has "
@@ -873,11 +1058,15 @@ def write_qwen_model(f, tensors, config):
 
     # (Qwen3.5 stores this as the difference from 1.)
     shift = 1.0 if config.get('is_hybrid') else 0.0
-    write_rmsnorm(f, tensors['model.norm.weight'] + shift, eps,
-                  label='model.norm')
+    if config.get('hc_count'):
+        write_hyper_connection(f, tensors, 'model.hyper_connection_mixer',
+                               config, shift)
+    else:
+        write_rmsnorm(f, tensors['model.norm.weight'] + shift, eps,
+                      label='model.norm')
 
-    lm_w = tensors.get('lm_head.weight',
-                        tensors['model.embed_tokens.weight'])
+    lm_w = tensors['lm_head.weight' if 'lm_head.weight' in tensors
+                   else 'model.embed_tokens.weight']
     write_linear(f, lm_w, None, label='lm_head')
 
 
@@ -949,20 +1138,39 @@ def write_bert_model(f, tensors, config):
 # Config normalisation — map HF config.json fields to unified keys
 # ---------------------------------------------------------------------------
 def normalise_hybrid_config(raw):
-    """The settings that only Qwen3.5 and later have"""
-    if raw.get('model_type') not in QWEN_HYBRID_TYPES:
+    """
+    The settings that only Qwen3.5 and later (and, in part, Qwen3-VL) have
+    """
+    # The whole context (262144 tokens or more) would take a lot of memory. This
+    # is the size of the KV cache, unless set_max_kv_seq_len() changes it.
+    length = {'max_position_embeddings': min(
+        raw.get('max_position_embeddings', 32768), MAX_SEQ_LEN)}
+    model_type = raw.get('model_type')
+    if model_type in QWEN_VL_TYPES:
+        return {**length, 'is_moe_normalized': True}
+    if model_type not in QWEN_HYBRID_TYPES:
         return {}
+    extra = {}
+    if model_type in QWEN4_TYPES:
+        eos = raw.get('eos_token_id')
+        # (These are the defaults of the reference implementation.)
+        extra = {
+            'eos_token_id': eos[0] if isinstance(eos, list) else eos,
+            **{k: raw.get(k, v) for k, v in (
+                ('hc_count', 4), ('ngram_size', 3), ('heads_per_ngram', 8),
+                ('indexer_n_heads', 4), ('indexer_head_dim', 256),
+                ('indexer_budget', 2048), ('indexer_compress_ratio', 4))},
+        }
     rope = raw.get('rope_parameters') or {}
     fraction = rope.get('partial_rotary_factor',
                         raw.get('partial_rotary_factor', 0.25))
     return {
         'is_hybrid': True,
-        'is_moe_normalized': True,
+        'is_moe_normalized': raw.get('norm_topk_prob', True),
+        'output_gate_type': raw.get('output_gate_type'),
+        **length,
+        **extra,
         'rotary_dim': int(raw['head_dim'] * fraction),
-        # The whole context (262144 tokens) would take a lot of memory. This is
-        # the size of the KV cache, unless set_max_kv_seq_len() changes it.
-        'max_position_embeddings': min(
-            raw.get('max_position_embeddings', 32768), MAX_SEQ_LEN),
         **{k: raw[k] for k in ('linear_num_key_heads',
                                'linear_num_value_heads',
                                'linear_key_head_dim', 'linear_value_head_dim',
@@ -1026,7 +1234,7 @@ def normalise_config(raw, arch, mask_val):
 class LazyTensors(Mapping):
     """
     Reads each tensor from disk when it is used, so that the whole checkpoint
-    never has to fit in memory as float32.
+    never has to fit in memory. All but integers become float32.
     """
     def __init__(self):
         self.files = {}  # key -> open safetensors file
@@ -1035,7 +1243,12 @@ class LazyTensors(Mapping):
         t = self.files[key].get_tensor(key)
         if 'bfloat16' in str(t.dtype):
             t = t.astype(ml_dtypes.bfloat16, copy=False)
+        if np.issubdtype(t.dtype, np.integer):
+            return t
         return t.astype(np.float32)
+
+    def is_bfloat16(self, key):
+        return self.files[key].get_slice(key).get_dtype() == 'BF16'
 
     def __iter__(self):
         return iter(self.files)
@@ -1110,8 +1323,8 @@ def main():
                              'memory, but it is lossy, and outputs will no '
                              'longer match the reference implementation)')
     parser.add_argument('--max_seq_len', type=int, default=40960,
-                        help='Longest sequence, for Qwen3.5 and later '
-                             '(default: 40960)')
+                        help='Longest sequence, for Qwen3.5 and later, '
+                             'and for Qwen3-VL (default: 40960)')
     parser.add_argument('--weight_quant_bits', type=int, default=0,
                         choices=[0, 4, 8],
                         help='Weight quantization bits (default: 0, for '
@@ -1188,7 +1401,7 @@ def main():
         if model_type in QWEN_HYBRID_TYPES:
             check_qwen_hybrid(raw_config)
         check_qwen_rope(raw_config)
-        if model_type == 'qwen3_moe':
+        if model_type in ('qwen3_moe', 'qwen3_vl_moe'):
             check_qwen_experts(raw_config)
     config = normalise_config(raw_config, arch, args.mask_val)
     if (arch == 'gpt2') and (config['activation_function'] != 'gelu_new'):
@@ -1199,7 +1412,7 @@ def main():
 
     tensors = load_safetensors(model_dir)
     if arch == 'qwen':
-        if model_type in QWEN_HYBRID_TYPES:
+        if model_type in QWEN_HYBRID_TYPES + QWEN_VL_TYPES:
             tensors = TextTensors(tensors)
         check_qwen_tensors(tensors, model_type, config['n_layer'])
 
