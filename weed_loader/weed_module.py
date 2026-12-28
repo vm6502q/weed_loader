@@ -154,7 +154,7 @@ class WeedModule:
         Weed.weed_lib.save_module(self.mid, c_string_ptr)
         self._throw_if_error()
 
-    def forward(self, t, fetch=True):
+    def forward(self, t, fetch=True, as_list=True):
         """Applies forward inference on tensor.
 
         Applies the loaded model to the tensor "t" as input.
@@ -163,6 +163,9 @@ class WeedModule:
             t (WeedTensor): The Tensor on which to apply the Module
             fetch (bool): Set to False to skip copying the output to Python,
                 when only the effect on the KV cache is of interest.
+            as_list (bool): Set to False to get real output data as a ctypes
+                array of doubles, instead of a list. This is much faster for
+                large outputs, and numpy can read it without a copy.
 
         Returns:
             The WeedTensor output from the Module (or None, if not fetching)
@@ -212,7 +215,7 @@ class WeedModule:
         double_ptr = ctypes.cast(data_out, ctypes.POINTER(ctypes.c_double))
 
         if dtype_out == DType.REAL:
-            data = double_ptr[:d_size_out]
+            data = double_ptr[:d_size_out] if as_list else data_out
         else:
             data = []
             for i in range(d_size_out):
