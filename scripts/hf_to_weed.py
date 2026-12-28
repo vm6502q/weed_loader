@@ -14,7 +14,7 @@ Usage:
     python3 hf_to_weed.py --model_dir <path_to_hf_model> --output <output.weed> --arch gpt2
     python3 hf_to_weed.py --list_keys --model_dir <path_to_hf_model>
 
-Supported architectures: gpt2, qwen (Qwen2 and Qwen2.5 text models only)
+Supported architectures: gpt2, qwen (Qwen2, Qwen2.5 and Qwen3 dense text models)
 """
 
 import argparse
@@ -77,6 +77,7 @@ class ModuleType:
     ROPE_T                        = 31
     SWIGLU_T                      = 32
     QWEN_DECODER_LAYER_T          = 33
+    MULTIHEAD_ATTENTION_QK_NORM_T = 34
 
 # StorageType enum — matches storage_type.hpp exactly.
 class StorageType:
@@ -122,15 +123,15 @@ def write_bool(f, x):            w_bool(f, x)
 # ---------------------------------------------------------------------------
 def write_storage(f, arr: np.ndarray):
     # Weed is column-major (Fortran order) — flatten accordingly.
-    arr = np.asfortranarray(arr.astype(np.float32))
-    flat = arr.flatten(order='F')
+    # (Without a copy, if it already is: weights can be over a gigabyte.)
+    flat = np.asarray(arr, dtype=np.float32).ravel(order='F')
     # if arr.size > gpu_thresh:
     #     w_uint32(f, StorageType.REAL_GPU_DENSE)  # stype
     # else:
     w_uint32(f, StorageType.REAL_CPU_DENSE)  # stype
     write_symint(f, -1)                      # device ID (GPU)
     write_tcapint(f, flat.size)              # size (element count)
-    f.write(flat.tobytes())                  # raw float32 elements, column-major
+    f.write(flat.data)                  # raw float32 elements, column-major
 
 # ---------------------------------------------------------------------------
 # Parameter writer
@@ -142,7 +143,7 @@ DEBUG = False  # set to True to print file offsets for each parameter written
 def write_parameter(f, arr: np.ndarray, offset: int = 0, label: str = ''):
     # Weed uses column-major (Fortran) strides: stride[0]=1, stride[i]=prod(shape[:i])
     # This matches the stride computation in forward_int exactly.
-    arr_f = np.asfortranarray(arr.astype(np.float32))
+    arr_f = np.asfortranarray(arr, dtype=np.float32)
     shape = list(arr_f.shape)
     ndim  = len(shape)
     strides = [1] * ndim
@@ -266,8 +267,14 @@ def head_permutations(num_heads, num_kv_heads, head_dim):
 
 def write_multihead_attention(f, W_q, b_q, W_k, b_k, W_v, b_v, W_o, b_o,
                                d_model, num_heads, num_kv_heads, head_dim=None,
-                               rope_params=None, mask_val=-1e9, label='attn'):
-    """W_* are in HF Linear convention: (out_features, in_features)."""
+                               rope_params=None, mask_val=-1e9, label='attn',
+                               q_norm=None, k_norm=None):
+    """
+    W_* are in HF Linear convention: (out_features, in_features).
+
+    q_norm and k_norm are the optional (head_dim,) RMSNorm weights of Qwen3.
+    Every head shares them, so they need no re-ordering.
+    """
     if head_dim is None:
         head_dim = d_model // num_heads
 
@@ -284,7 +291,9 @@ def write_multihead_attention(f, W_q, b_q, W_k, b_k, W_v, b_v, W_o, b_o,
     if b_v is not None:
         b_v = b_v[kv_perm]
 
-    write_module_type(f, ModuleType.MULTIHEAD_ATTENTION_T)
+    has_qk_norm = q_norm is not None
+    write_module_type(f, ModuleType.MULTIHEAD_ATTENTION_QK_NORM_T if has_qk_norm
+                      else ModuleType.MULTIHEAD_ATTENTION_T)
     write_real(f, mask_val)
     write_symint(f, d_model)
     write_symint(f, num_heads)
@@ -300,6 +309,9 @@ def write_multihead_attention(f, W_q, b_q, W_k, b_k, W_v, b_v, W_o, b_o,
     write_bool(f, has_rope)
     if has_rope:
         write_rope(f, **rope_params)
+    if has_qk_norm:
+        write_rmsnorm(f, q_norm, label=f'{label}.q_norm')
+        write_rmsnorm(f, k_norm, label=f'{label}.k_norm')
 
 def write_transformer_encoder_layer(f, tensors, layer_idx, config, mask_val):
     d_model   = config['d_model']
@@ -384,11 +396,12 @@ def write_transformer_encoder_layer(f, tensors, layer_idx, config, mask_val):
 
 def write_qwen_transformer_layer(f, tensors, layer_idx, config, mask_val):
     """
-    Qwen2 decoder layer. Key differences from GPT-2/BERT:
+    Qwen2 or Qwen3 decoder layer. Key differences from GPT-2/BERT:
     - Separate q_proj, k_proj, v_proj (GQA: k/v heads may be fewer)
     - SwiGLU FFN: gate_proj + up_proj → silu(gate) * up → down_proj
     - RMSNorm instead of LayerNorm (no beta/bias — we write zeros)
     - Rotary embeddings are baked into weights; no explicit pos encoding module
+    - Qwen3 has an RMSNorm on the queries and keys of each head, and no biases
     """
     d_model      = config['d_model']
     d_ff         = config['d_ff']
@@ -430,7 +443,9 @@ def write_qwen_transformer_layer(f, tensors, layer_idx, config, mask_val):
                                'max_seq_len': max_seq_len,
                                'base': rope_base,
                            },
-                           mask_val=mask_val)
+                           mask_val=mask_val,
+                           q_norm=tensors.get(f'{pfx}.self_attn.q_norm.weight'),
+                           k_norm=tensors.get(f'{pfx}.self_attn.k_norm.weight'))
     write_swiglu(f, gate_w, up_w, down_w, label=f'{pfx}.mlp')
     write_rmsnorm(f, ln1_g, eps, label=f'{pfx}.input_layernorm')
     write_rmsnorm(f, ln2_g, eps, label=f'{pfx}.post_attention_layernorm')
@@ -470,11 +485,14 @@ def write_swiglu(f, gate_w: np.ndarray, up_w: np.ndarray,
     write_linear(f, up_w,   None, label=f'{label}.up_proj')
     write_linear(f, down_w, None, label=f'{label}.down_proj')
 
+QWEN_MODEL_TYPES = ('qwen2', 'qwen3')
+
 # Every tensor that write_qwen_model() writes to the Weed file
 QWEN_TENSOR_PATTERN = re.compile(
     r'model\.embed_tokens\.weight'
     r'|model\.layers\.\d+\.('
     r'self_attn\.[qkvo]_proj\.(weight|bias)'
+    r'|self_attn\.[qk]_norm\.weight'
     r'|mlp\.(gate|up|down)_proj\.weight'
     r'|(input|post_attention)_layernorm\.weight)'
     r'|model\.norm\.weight'
@@ -482,18 +500,34 @@ QWEN_TENSOR_PATTERN = re.compile(
 
 def check_qwen_model_type(model_type):
     """
-    Weed's Qwen decoder layer is the Qwen2 (and Qwen2.5) design. Other Qwen
-    families add parts that it lacks, like Qwen3's query and key norms.
+    Weed's Qwen decoder layer covers the Qwen2 (and Qwen2.5) and dense Qwen3
+    designs. Other Qwen families add parts that it lacks, like experts, vision,
+    or the linear attention of Qwen3.5.
     """
-    if ('qwen' in model_type) and (model_type != 'qwen2'):
+    if ('qwen' in model_type) and (model_type not in QWEN_MODEL_TYPES):
         sys.exit(f"ERROR: model_type '{model_type}' is not supported. Weed "
-                 "can only represent Qwen2 and Qwen2.5 text models "
-                 "(model_type 'qwen2'). Nothing was written.")
+                 "can only represent Qwen2, Qwen2.5 and dense Qwen3 text "
+                 "models (model_type 'qwen2' or 'qwen3'). Nothing was "
+                 "written.")
 
-def check_qwen_tensors(tensors):
+def check_qwen_rope(raw_config):
+    """
+    Weed's RoPE has no frequency scaling (like YaRN), so refuse a model that
+    needs it.
+    """
+    # (Newer transformers versions call this "rope_parameters", and always
+    # write it, with the type "default" when there is no scaling.)
+    rope = raw_config.get('rope_scaling') or raw_config.get('rope_parameters')
+    rope_type = (rope or {}).get('rope_type', (rope or {}).get('type'))
+    if rope_type not in (None, 'default'):
+        sys.exit(f"ERROR: RoPE scaling of type '{rope_type}' is not supported "
+                 "by Weed. Nothing was written.")
+
+def check_qwen_tensors(tensors, model_type, n_layer):
     """
     Refuse a checkpoint with tensors that write_qwen_model() would ignore,
-    since the converted model would have the wrong outputs.
+    since the converted model would have the wrong outputs. The same goes for
+    one with missing (or, for Qwen2, unexpected) query and key norms.
     """
     extra = sorted(k for k in tensors
                    if not QWEN_TENSOR_PATTERN.fullmatch(k)
@@ -502,8 +536,15 @@ def check_qwen_tensors(tensors):
     if extra:
         shown = ', '.join(extra[:4]) + (', ...' if len(extra) > 4 else '')
         sys.exit(f"ERROR: this checkpoint has {len(extra)} tensor(s) that "
-                 f"Weed's Qwen2 layers can't represent: {shown}. "
+                 f"Weed's Qwen layers can't represent: {shown}. "
                  "Nothing was written.")
+    norms = sum(1 for k in tensors if k.endswith(('.q_norm.weight',
+                                                  '.k_norm.weight')))
+    expected = 2 * n_layer if model_type == 'qwen3' else 0
+    if norms != expected:
+        sys.exit(f"ERROR: this checkpoint has {norms} query and key norms, "
+                 f"but a '{model_type}' model of {n_layer} layers has "
+                 f"{expected}. Nothing was written.")
 
 def write_qwen_model(f, tensors, config):
     n_layer     = config['n_layer']
@@ -674,14 +715,16 @@ def load_safetensors(model_dir: Path):
                     t = f.get_tensor(key)
                     if 'bfloat16' in str(t.dtype):
                         if not HAS_ML_DTYPES:
-                            print(f"  WARNING: skipping {key}: bfloat16 requires ml_dtypes (pip install ml_dtypes)")
-                            continue
-                        tensors[key] = t.astype(ml_dtypes.bfloat16).astype(np.float32)
+                            raise RuntimeError(f"{key} is bfloat16")
+                        tensors[key] = t.astype(ml_dtypes.bfloat16, copy=False).astype(np.float32)
                     else:
                         tensors[key] = t.astype(np.float32)
         except Exception as e:
-            print(f"  WARNING: skipping {st_path.name}: {e}")
-            continue
+            # (A model with missing weights would be useless.)
+            hint = ("" if HAS_ML_DTYPES else
+                    " (Models in bfloat16 need: pip install ml_dtypes)")
+            sys.exit(f"ERROR: can't read {st_path.name}: {e}.{hint} "
+                     "Nothing was written.")
 
     if not tensors:
         raise RuntimeError("No tensors loaded — check model directory contents.")
@@ -758,6 +801,7 @@ def main():
         write_bert_model(None, None, None)  # raises: not supported
     if arch == 'qwen':
         check_qwen_model_type(model_type)
+        check_qwen_rope(raw_config)
     config = normalise_config(raw_config, arch, args.mask_val)
     if (arch == 'gpt2') and (config['activation_function'] != 'gelu_new'):
         print(f"WARNING: activation_function is "
@@ -767,7 +811,7 @@ def main():
 
     tensors = load_safetensors(model_dir)
     if arch == 'qwen':
-        check_qwen_tensors(tensors)
+        check_qwen_tensors(tensors, model_type, config['n_layer'])
 
     output_path = Path(args.output)
     with open(output_path, 'wb') as f:

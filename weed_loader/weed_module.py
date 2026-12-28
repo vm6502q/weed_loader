@@ -78,16 +78,18 @@ class WeedModule:
         Weed.weed_lib.save_module(self.mid, c_string_ptr)
         self._throw_if_error()
 
-    def forward(self, t):
+    def forward(self, t, fetch=True):
         """Applies forward inference on tensor.
 
         Applies the loaded model to the tensor "t" as input.
 
         Args:
             t (WeedTensor): The Tensor on which to apply the Module
+            fetch (bool): Set to False to skip copying the output to Python,
+                when only the effect on the KV cache is of interest.
 
         Returns:
-            The WeedTensor output from the Module
+            The WeedTensor output from the Module (or None, if not fetching)
 
         Raises:
             RuntimeError: Weed C++ library raised an exception.
@@ -109,6 +111,9 @@ class WeedModule:
                 WeedModule._double_byref(t.data) if t.dtype == DType.REAL else WeedModule._complex_byref(t.data)
             )
         self._throw_if_error()
+
+        if not fetch:
+            return None
 
         n = Weed.weed_lib.get_result_index_count(self.mid)
 
